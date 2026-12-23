@@ -310,16 +310,24 @@ export function App() {
       if (!rc) return;
       const el = textareaRef.current;
       const focused = el && document.activeElement === el;
-      const startAnchor = focused ? rc.createAnchor(el.selectionStart, "right") : null;
-      const endAnchor = focused ? rc.createAnchor(el.selectionEnd, "right") : null;
+      const startAnchor = focused
+        ? rc.createAnchor(rc.utf16ToOffset(el.selectionStart), "right")
+        : null;
+      const endAnchor = focused
+        ? rc.createAnchor(rc.utf16ToOffset(el.selectionEnd), "right")
+        : null;
 
       const remap = mutate(rc);
       persistLocalClient(noteId, rc);
       syncUiFromClient();
 
       if (focused && startAnchor && endAnchor) {
-        const nextStart = rc.resolveAnchor(remap ? remap(startAnchor) : startAnchor);
-        const nextEnd = rc.resolveAnchor(remap ? remap(endAnchor) : endAnchor);
+        const nextStart = rc.offsetToUtf16(
+          rc.resolveAnchor(remap ? remap(startAnchor) : startAnchor),
+        );
+        const nextEnd = rc.offsetToUtf16(
+          rc.resolveAnchor(remap ? remap(endAnchor) : endAnchor),
+        );
         requestAnimationFrame(() => {
           if (textareaRef.current && document.activeElement === textareaRef.current) {
             textareaRef.current.setSelectionRange(nextStart, nextEnd);
@@ -608,7 +616,7 @@ export function App() {
     const el = textareaRef.current;
     const ws = roomWsRef.current;
     if (!rc || !el || !online || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const anchor = rc.createAnchor(el.selectionStart, "right");
+    const anchor = rc.createAnchor(rc.utf16ToOffset(el.selectionStart), "right");
     const msg: ClientRoomMessage = { type: "cursor", anchor };
     ws.send(JSON.stringify(msg));
   };
@@ -1059,7 +1067,7 @@ export function App() {
           <footer className="paper-footer">
             <span>
               {wordCount(docText)} words
-              {docNodeCount >= 1200 ? ` · ${docNodeCount}/1,800 node limit` : ""}
+              {docNodeCount >= 9000 ? ` · ${docNodeCount.toLocaleString()}/12,000 node limit` : ""}
             </span>
             <div className="header-group">
               {canUndo && (

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { canApplyOp, FugueDoc, type CursorAnchor, type FugueOp, type SyncState } from "fugue-lemmascript";
+import { canApplyOpFast, FugueDoc, type CursorAnchor, type FugueOp, type SyncState } from "fugue-lemmascript";
 import {
   colorForEmail,
   fugueOpKey,
@@ -24,8 +24,8 @@ export interface Env extends StytchConfig, ResendConfig {
 
 const MAX_BYTES = 512_000;
 const MAX_OPS_PER_MSG = 4_000;
-// Stopgap guard against recursive tree-traversal stack overflow in fugue-lemmascript v0.1
-const MAX_DOC_NODES = 1_800;
+// Leaves comfortable headroom under Cloudflare SQLite DO's 2 MiB per-key storage limit
+const MAX_DOC_NODES = 12_000;
 const OTP_TTL_SECONDS = 10 * 60;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_RATE_LIMIT_PAIR_MAX = 5; // per (ip, email) / 10 min
@@ -261,7 +261,7 @@ function isValidFugueOp(x: unknown): x is FugueOp {
       isValidFugueId(o.parent) &&
       (o.side === "left" || o.side === "right") &&
       typeof o.value === "string" &&
-      o.value.length === 1
+      Array.from(o.value).length === 1
     );
   }
   if (o.tag === "delete") {
@@ -904,8 +904,8 @@ export class NoteRoom extends DurableObject<Env> {
         return;
       }
 
-      // Sanity check against canApplyOp for single-op batches; full batch already verified above
-      if (validOps.length === 1 && !canApplyOp(this.doc.getTree(), validOps[0])) {
+      // Sanity check against verified iterative canApplyOpFast for single-op batches
+      if (validOps.length === 1 && !canApplyOpFast(this.doc.getTree(), validOps[0])) {
         this.sendWs(ws, {
           type: "rejected",
           reason: "Operation not causally ready — re-syncing from server.",

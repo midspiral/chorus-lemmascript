@@ -578,7 +578,23 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(aliceClient.getText(), "ALICE BOBPX world");
     assert.equal(bobClient.getText(), "ALICE BOBPX world");
 
-    // 10. Node-cap check: deletes STILL allowed when a note reaches 1,800 nodes!
+    // 9b. Emoji code-point sync + UTF-16 caret preservation (fugue-lemmascript@468d414)
+    const { opsToSend: emojiOps } = aliceClient.insert(aliceClient.getDoc().length, " 🚀");
+    assert.equal(emojiOps.length, 2, "Space + 🚀 must be 2 code-point ops");
+    await sendAndAck(aliceWs, aliceClient, emojiOps);
+    const bobGotEmoji = (await bobWs5.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    bobClient.onRemoteOps(bobGotEmoji.ops);
+    assert.equal(aliceClient.getText(), "ALICE BOBPX world 🚀");
+    assert.equal(bobClient.getText(), "ALICE BOBPX world 🚀");
+    // Caret right after "🚀" in UTF-16 is length 21, which maps to node offset 20 and back to 21!
+    const utf16End = aliceClient.getText().length;
+    const emojiEndAnchor = aliceClient.createAnchor(aliceClient.utf16ToOffset(utf16End), "right");
+    assert.equal(aliceClient.offsetToUtf16(aliceClient.resolveAnchor(emojiEndAnchor)), utf16End);
+
+    // 10. Large-document scale (12,000 nodes, zero stack overflow) + deletes allowed at cap!
     const capRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Cap Note" }),
@@ -593,23 +609,31 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     >;
     capClient.onWelcome(capWelcome);
 
-    // Root sentinel is 1 node -> insert 1,799 chars to reach exactly 1,800 nodes!
-    const { opsToSend: fillOps } = capClient.insert(0, "x".repeat(1799));
-    await sendAndAck(capWs, capClient, fillOps);
-    assert.equal(capClient.getDoc().nodeCount, 1800);
+    // Root sentinel is 1 node -> insert 11,999 chars across 4 batches (well past old 3,000-char cliff!)
+    for (const chunkLen of [3000, 3000, 3000, 2999]) {
+      const { opsToSend: chunkOps } = capClient.insert(capClient.getDoc().length, "x".repeat(chunkLen));
+      await sendAndAck(capWs, capClient, chunkOps);
+    }
+    assert.equal(capClient.getDoc().nodeCount, 12000);
 
-    // One more insert MUST be rejected (exceeds 1,800 nodes)
+    // GET /api/notes/:id succeeds at 12,000 nodes (never 500 stack overflow!)
+    const capGet = await api(aliceJar, `/api/notes/${capNote.id}`);
+    assert.equal(capGet.status, 200);
+    const capData = (await capGet.json()) as { text: string };
+    assert.equal(capData.text.length, 11999);
+
+    // One more insert MUST be rejected (exceeds 12,000 nodes)
     const { opsToSend: overOps } = capClient.insert(0, "y");
     capWs.send({ type: "ops", ops: overOps });
     const capRej = (await capWs.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.ok(capRej.reason.includes("1800-node limit"));
+    assert.ok(capRej.reason.includes("12000-node limit"));
     capClient.onRejected(capRej);
     capWs.close();
 
-    // Reconnect and DELETE 10 characters at 1,800 nodes -> MUST SUCCEED!
+    // Reconnect and DELETE 10 characters at 12,000 nodes -> MUST SUCCEED!
     const capWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${capNote.id}/ws`);
     capWs2.send({ type: "sync", syncState: capClient.getSyncStateForHandshake() });
     const capWelcome2 = (await capWs2.nextWhere((m) => m.type === "welcome")) as Extract<
@@ -619,10 +643,10 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     capClient.onWelcome(capWelcome2);
     const { opsToSend: delAtCapOps } = capClient.delete(0, 10);
     await sendAndAck(capWs2, capClient, delAtCapOps);
-    assert.equal(capClient.getText().length, 1789);
+    assert.equal(capClient.getText().length, 11989);
     capWs2.close();
 
-    // 11. Durable Object restart persistence!
+    // 11. Durable Object restart persistence (both normal + 12,000-node large note)!
     aliceWs.close();
     bobWs5.close();
     await mf.dispose();
@@ -631,7 +655,12 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     const afterRestart = await api(aliceJar, `/api/notes/${note.id}`);
     assert.equal(afterRestart.status, 200);
     const persisted = (await afterRestart.json()) as { note: NoteSummary; text: string };
-    assert.equal(persisted.text, "ALICE BOBPX world");
+    assert.equal(persisted.text, "ALICE BOBPX world 🚀");
+
+    const largeAfterRestart = await api(aliceJar, `/api/notes/${capNote.id}`);
+    assert.equal(largeAfterRestart.status, 200);
+    const persistedLarge = (await largeAfterRestart.json()) as { text: string };
+    assert.equal(persistedLarge.text.length, 11989);
   } finally {
     await mf.dispose();
     rmSync(dir, { recursive: true, force: true });

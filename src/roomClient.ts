@@ -112,6 +112,14 @@ export class RoomClient {
     return this.doc.resolveAnchor(anchor);
   }
 
+  utf16ToOffset(utf16Index: number): number {
+    return this.doc.utf16ToOffset(utf16Index);
+  }
+
+  offsetToUtf16(nodeOffset: number): number {
+    return this.doc.offsetToUtf16(nodeOffset);
+  }
+
   /**
    * Dotted Version Vector of ONLY server-committed ops (never leaking provisional
    * or unconfirmed local ops into the server handshake).
