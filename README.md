@@ -2,6 +2,8 @@
 
 Local-first, real-time collaborative notes showcasing [`fugue-lemmascript`](https://github.com/midspiral/fugue-lemmascript) on **Cloudflare Workers + SQLite Durable Objects + Hibernatable WebSockets**.
 
+Try the live app: [chorus-lemmascript.namin.workers.dev](https://chorus-lemmascript.namin.workers.dev)
+
 See [DESIGN.md](DESIGN.md) for the architecture and verification boundary.
 
 ## Run Locally

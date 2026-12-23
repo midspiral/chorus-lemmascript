@@ -1,0 +1,33 @@
+name: Verify Chorus
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+      - run: npm ci && npm run build
+        working-directory: .tooling/lemmascript-quint
+      - run: npm install --global @informalsystems/quint@0.32.0
+      - run: npm run verify:all
+        env:
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
