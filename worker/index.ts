@@ -23,7 +23,12 @@ export interface Env extends StytchConfig, ResendConfig {
 
 const MAX_BYTES = 512_000;
 const MAX_OPS_PER_MSG = 4_000;
+// Guard against recursive tree-traversal stack overflow in fugue-lemmascript v0.1
+const MAX_DOC_NODES = 1_800;
 const OTP_TTL_SECONDS = 10 * 60;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RATE_LIMIT_MAX = 5;
+const OTP_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DEV_FALLBACK_SECRET = "chorus-local-dev-secret-not-for-production";
 
@@ -42,9 +47,24 @@ function json(value: unknown, status = 200, cookies: string[] = []): Response {
   return new Response(JSON.stringify(value), { status, headers });
 }
 
-async function digest(value: string): Promise<string> {
+async function digestHex(value: string): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function randomHex(byteLen = 16): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function randomSixDigitCode(): string {
@@ -256,17 +276,45 @@ function isValidAnchor(x: unknown): x is CursorAnchor {
   return isValidFugueId(o.id) && (o.bias === "left" || o.bias === "right");
 }
 
-// ── Durable Object 1: UserIndex (per-email live sidebar index) ──────────────
+// ── Durable Object 1: UserIndex (per-email live sidebar + server-side OTP) ──
+
+interface OtpChallenge {
+  id: string;
+  email: string;
+  provider: "resend" | "stytch" | "development";
+  salt: string;
+  codeHash?: string;
+  methodId?: string;
+  expiresAt: number;
+  attempts: number;
+}
 
 export class UserIndex extends DurableObject<Env> {
   private notes: Record<string, NoteSummary> = {};
+  private otpChallenges: Record<string, OtpChallenge> = {};
+  private otpSendTimestamps: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const saved = await ctx.storage.get<Record<string, NoteSummary>>("notes");
-      if (saved) this.notes = saved;
+      const [savedNotes, savedChallenges, savedSends] = await Promise.all([
+        ctx.storage.get<Record<string, NoteSummary>>("notes"),
+        ctx.storage.get<Record<string, OtpChallenge>>("otpChallenges"),
+        ctx.storage.get<number[]>("otpSendTimestamps"),
+      ]);
+      if (savedNotes) this.notes = savedNotes;
+      if (savedChallenges) this.otpChallenges = savedChallenges;
+      if (savedSends) this.otpSendTimestamps = savedSends;
     });
+  }
+
+  private pruneExpiredOtp(now: number) {
+    for (const [id, ch] of Object.entries(this.otpChallenges)) {
+      if (ch.expiresAt <= now) delete this.otpChallenges[id];
+    }
+    this.otpSendTimestamps = this.otpSendTimestamps.filter(
+      (ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS,
+    );
   }
 
   private sortedNotes(): NoteSummary[] {
@@ -326,6 +374,112 @@ export class UserIndex extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    // ── Server-side OTP Challenge Creation (rate-limited, salted) ──
+    if (request.method === "POST" && url.pathname === "/auth/challenge") {
+      const body = (await request.json()) as {
+        email: string;
+        provider: "resend" | "stytch" | "development";
+        code?: string;
+        methodId?: string;
+      };
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        const now = Date.now();
+        this.pruneExpiredOtp(now);
+        if (this.otpSendTimestamps.length >= OTP_RATE_LIMIT_MAX) {
+          return json(
+            { error: "Too many verification codes requested. Please wait a few minutes." },
+            429,
+          );
+        }
+
+        const id = randomHex(16);
+        const salt = randomHex(16);
+        const codeHash =
+          typeof body.code === "string"
+            ? await digestHex(`${salt}:${body.email}:${body.code}`)
+            : undefined;
+
+        this.otpChallenges[id] = {
+          id,
+          email: body.email,
+          provider: body.provider,
+          salt,
+          codeHash,
+          methodId: body.methodId,
+          expiresAt: now + OTP_TTL_SECONDS * 1000,
+          attempts: 0,
+        };
+        this.otpSendTimestamps.push(now);
+        await this.ctx.storage.put({
+          otpChallenges: this.otpChallenges,
+          otpSendTimestamps: this.otpSendTimestamps,
+        });
+        return json({ challengeId: id }, 201);
+      });
+    }
+
+    // ── Server-side OTP Verification (single-use, attempt-capped) ──
+    if (request.method === "POST" && url.pathname === "/auth/verify") {
+      const body = (await request.json()) as {
+        challengeId: string;
+        email: string;
+        code: string;
+      };
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        const now = Date.now();
+        this.pruneExpiredOtp(now);
+
+        const ch = this.otpChallenges[body.challengeId];
+        if (!ch || ch.email !== body.email || ch.expiresAt <= now) {
+          await this.ctx.storage.put("otpChallenges", this.otpChallenges);
+          return json({ error: "Verification code expired. Please request a new one." }, 401);
+        }
+
+        if (ch.attempts >= OTP_MAX_ATTEMPTS) {
+          delete this.otpChallenges[body.challengeId];
+          await this.ctx.storage.put("otpChallenges", this.otpChallenges);
+          return json({ error: "Too many failed attempts. Please request a new code." }, 429);
+        }
+
+        ch.attempts += 1;
+
+        let valid = false;
+        if (ch.provider === "stytch") {
+          const verified = await authenticateEmailOtp(
+            this.env,
+            ch.methodId || "",
+            body.code,
+            ch.email,
+          );
+          valid = Boolean(verified);
+        } else if (ch.codeHash) {
+          const candidate = await digestHex(`${ch.salt}:${ch.email}:${body.code}`);
+          valid = timingSafeEqualStr(candidate, ch.codeHash);
+        }
+
+        if (!valid) {
+          const exhausted = ch.attempts >= OTP_MAX_ATTEMPTS;
+          if (exhausted) {
+            delete this.otpChallenges[body.challengeId];
+          }
+          await this.ctx.storage.put("otpChallenges", this.otpChallenges);
+          return json(
+            {
+              error: exhausted
+                ? "Too many failed attempts. Please request a new code."
+                : "Invalid verification code.",
+            },
+            exhausted ? 429 : 401,
+          );
+        }
+
+        // Single-use: consume and delete the challenge immediately on success
+        delete this.otpChallenges[body.challengeId];
+        await this.ctx.storage.put("otpChallenges", this.otpChallenges);
+        return json({ ok: true, email: ch.email });
+      });
+    }
+
     if (request.method === "GET" && url.pathname === "/notes") {
       return json({ notes: this.sortedNotes() });
     }
@@ -363,6 +517,8 @@ interface NoteMeta {
   title: string;
   members: Record<string, Role>;
   nextReplicaId: number;
+  /** Maps every issued replicaId -> email that owns it (enforces PairwiseCompatible). */
+  replicaOwners: Record<number, string>;
   minReplicaByEmail?: Record<string, number>;
   updatedAt: number;
   deleted: boolean;
@@ -378,18 +534,27 @@ interface SocketAttachment {
 export class NoteRoom extends DurableObject<Env> {
   private meta: NoteMeta | null = null;
   private doc: FugueDoc = new FugueDoc(1);
+  private loadError: string | null = null;
+  private lastIndexSyncAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const savedMeta = await ctx.storage.get<NoteMeta>("meta");
       const savedDoc = await ctx.storage.get<string>("doc");
-      if (savedMeta) this.meta = savedMeta;
+      if (savedMeta) {
+        this.meta = {
+          ...savedMeta,
+          replicaOwners: savedMeta.replicaOwners ?? {},
+        };
+      }
       if (savedDoc) {
         try {
           this.doc = FugueDoc.load(savedDoc, 1);
-        } catch {
-          this.doc = new FugueDoc(1);
+        } catch (err) {
+          // NEVER silently replace a corrupt/oversized doc with an empty one!
+          this.loadError = err instanceof Error ? err.message : String(err);
+          console.error("NoteRoom failed to load saved FugueDoc:", this.loadError);
         }
       }
     });
@@ -428,6 +593,17 @@ export class NoteRoom extends DurableObject<Env> {
     } catch {
       return null;
     }
+  }
+
+  private activeReplicaIds(): Set<number> {
+    const active = new Set<number>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (att && typeof att.replicaId === "number") {
+        active.add(att.replicaId);
+      }
+    }
+    return active;
   }
 
   private currentPeers(): PresencePeer[] {
@@ -477,8 +653,26 @@ export class NoteRoom extends DurableObject<Env> {
     }
   }
 
+  private async fetchWithRetry(
+    stub: DurableObjectStub<UserIndex>,
+    url: string,
+    init?: RequestInit,
+  ) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await stub.fetch(url, init);
+        if (res.ok) return;
+      } catch (err) {
+        if (attempt === 1) {
+          console.error("UserIndex sync failed after retry:", url, err);
+        }
+      }
+    }
+  }
+
   private async syncUserIndexes(removedEmails: string[] = []) {
     if (!this.meta) return;
+    this.lastIndexSyncAt = Date.now();
     const tasks: Promise<unknown>[] = [];
     if (!this.meta.deleted) {
       for (const email of Object.keys(this.meta.members)) {
@@ -486,7 +680,7 @@ export class NoteRoom extends DurableObject<Env> {
         if (!summary) continue;
         const stub = this.env.USER_INDEX.get(this.env.USER_INDEX.idFromName(email));
         tasks.push(
-          stub.fetch("https://index/upsert", {
+          this.fetchWithRetry(stub, "https://index/upsert", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(summary),
@@ -497,7 +691,7 @@ export class NoteRoom extends DurableObject<Env> {
     for (const email of removedEmails) {
       const stub = this.env.USER_INDEX.get(this.env.USER_INDEX.idFromName(email));
       tasks.push(
-        stub.fetch(`https://index/notes/${encodeURIComponent(this.meta.id)}`, {
+        this.fetchWithRetry(stub, `https://index/notes/${encodeURIComponent(this.meta.id)}`, {
           method: "DELETE",
         }),
       );
@@ -506,7 +700,7 @@ export class NoteRoom extends DurableObject<Env> {
   }
 
   private async persist() {
-    if (!this.meta) return;
+    if (!this.meta || this.loadError) return;
     await this.ctx.storage.put({
       meta: this.meta,
       doc: this.doc.save(),
@@ -514,21 +708,14 @@ export class NoteRoom extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
-    if (typeof raw !== "string" || raw.length > MAX_BYTES) return;
+    if (typeof raw !== "string") return;
     const att = this.getAttachment(ws);
-    if (!att || !this.meta || this.meta.deleted) {
+    if (!att || !this.meta || this.meta.deleted || this.loadError) {
       try {
-        ws.close(1008, "Note unavailable");
+        ws.close(1008, this.loadError ? "Note storage error" : "Note unavailable");
       } catch {
         // ignore
       }
-      return;
-    }
-
-    let msg: ClientRoomMessage;
-    try {
-      msg = JSON.parse(raw) as ClientRoomMessage;
-    } catch {
       return;
     }
 
@@ -545,6 +732,23 @@ export class NoteRoom extends DurableObject<Env> {
       } catch {
         // ignore
       }
+      return;
+    }
+
+    if (raw.length > MAX_BYTES) {
+      this.sendWs(ws, {
+        type: "rejected",
+        reason: "Message exceeds maximum payload size.",
+        myRole,
+        fullOps: this.doc.getOpLog(),
+      });
+      return;
+    }
+
+    let msg: ClientRoomMessage;
+    try {
+      msg = JSON.parse(raw) as ClientRoomMessage;
+    } catch {
       return;
     }
 
@@ -581,8 +785,21 @@ export class NoteRoom extends DurableObject<Env> {
         return;
       }
 
-      if (msg.ops.length === 0 || msg.ops.length > MAX_OPS_PER_MSG) return;
+      if (msg.ops.length === 0) return;
+
+      // Explicit rejection rather than silent drop on oversized batch
+      if (msg.ops.length > MAX_OPS_PER_MSG) {
+        this.sendWs(ws, {
+          type: "rejected",
+          reason: `Edit batch too large (max ${MAX_OPS_PER_MSG} operations per sync).`,
+          myRole,
+          fullOps: this.doc.getOpLog(),
+        });
+        return;
+      }
+
       const validOps: FugueOp[] = [];
+      let insertOpsCount = 0;
       for (const op of msg.ops) {
         if (!isValidFugueOp(op)) {
           this.sendWs(ws, {
@@ -593,14 +810,43 @@ export class NoteRoom extends DurableObject<Env> {
           });
           return;
         }
+        // Enforce PairwiseCompatible: every inserted op MUST carry this socket's assigned replicaId!
+        if (op.tag === "insert") {
+          if (op.id.replica !== att.replicaId) {
+            this.sendWs(ws, {
+              type: "rejected",
+              reason: `Replica ID mismatch (expected ${att.replicaId}, got ${op.id.replica}).`,
+              myRole,
+              fullOps: this.doc.getOpLog(),
+            });
+            return;
+          }
+          insertOpsCount += 1;
+        }
         validOps.push(op);
       }
 
+      // Guard against recursive traversal stack overflow before mutating canonical doc
+      if (this.doc.nodeCount + insertOpsCount > MAX_DOC_NODES) {
+        this.sendWs(ws, {
+          type: "rejected",
+          reason: `Note reached the current size limit (${MAX_DOC_NODES} CRDT nodes).`,
+          myRole,
+          fullOps: this.doc.getOpLog(),
+        });
+        return;
+      }
+
+      let shouldSyncIndex = false;
       await this.ctx.blockConcurrencyWhile(async () => {
-        if (!this.meta || this.meta.deleted) return;
+        if (!this.meta || this.meta.deleted || this.loadError) return;
         this.doc.applyRemoteOps(validOps);
-        this.meta.updatedAt = Date.now();
+        const now = Date.now();
+        this.meta.updatedAt = now;
         await this.persist();
+        if (now - this.lastIndexSyncAt >= 5_000) {
+          shouldSyncIndex = true;
+        }
       });
 
       const broadcast: ServerRoomMessage = {
@@ -615,6 +861,10 @@ export class NoteRoom extends DurableObject<Env> {
         if (peerAtt && this.meta.members[peerAtt.email]) {
           this.sendWs(peerWs, broadcast);
         }
+      }
+
+      if (shouldSyncIndex) {
+        this.ctx.waitUntil(this.syncUserIndexes());
       }
       return;
     }
@@ -642,6 +892,10 @@ export class NoteRoom extends DurableObject<Env> {
     const url = new URL(request.url);
     const viewerEmail = (request.headers.get("X-Viewer-Email") || "").trim().toLowerCase();
 
+    if (this.loadError) {
+      return json({ error: "Failed to load note state from durable storage." }, 500);
+    }
+
     // ── WebSocket Upgrade ────────────────────────────────────────
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       if (!viewerEmail || !this.meta || this.meta.deleted || !this.meta.members[viewerEmail]) {
@@ -656,15 +910,25 @@ export class NoteRoom extends DurableObject<Env> {
       await this.ctx.blockConcurrencyWhile(async () => {
         if (!this.meta) return;
         const minAllowed = this.meta.minReplicaByEmail?.[viewerEmail] ?? 2;
+        const ownerOfRequested = this.meta.replicaOwners[requested];
+        const activeReplicas = this.activeReplicaIds();
+
+        // Reuse requested replicaId ONLY if:
+        //   1. It is a valid issued ID >= minAllowed (not burned by revocation),
+        //   2. It belongs to this exact authenticated user (`replicaOwners`), AND
+        //   3. No currently connected tab/socket is already holding it (prevents duplicate-tab collision!).
         if (
           Number.isInteger(requested) &&
           requested >= minAllowed &&
-          requested < this.meta.nextReplicaId
+          requested < this.meta.nextReplicaId &&
+          ownerOfRequested === viewerEmail &&
+          !activeReplicas.has(requested)
         ) {
           replicaId = requested;
         } else {
           replicaId = this.meta.nextReplicaId;
           this.meta.nextReplicaId += 1;
+          this.meta.replicaOwners[replicaId] = viewerEmail;
           await this.ctx.storage.put("meta", this.meta);
         }
       });
@@ -701,6 +965,7 @@ export class NoteRoom extends DurableObject<Env> {
           title: title || "Untitled",
           members: { [viewerEmail]: "owner" },
           nextReplicaId: 2,
+          replicaOwners: {},
           updatedAt: Date.now(),
           deleted: false,
         };
@@ -863,7 +1128,7 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    // ── Auth Routes ──────────────────────────────────────────────
+    // ── Auth Routes (Server-side salted single-use OTP in UserIndex DO) ──
     if (request.method === "GET" && url.pathname === "/api/auth/me") {
       const email = await verifiedSessionEmail(request, env);
       return json({ email, authMode: emailAuthMode(request, env) });
@@ -885,24 +1150,33 @@ export default {
       const email = normalizeEmail(body.email);
       if (!email) return json({ error: "Please enter a valid email address." }, 400);
 
+      const userStub = env.USER_INDEX.get(env.USER_INDEX.idFromName(email));
+
+      let code: string | undefined;
+      let methodId: string | undefined;
       if (provider === "stytch") {
         try {
-          const { methodId } = await sendEmailOtp(env, email);
-          const token = await signToken(
-            { k: "otp", email, provider: "stytch", methodId },
-            secret,
-            OTP_TTL_SECONDS,
-          );
-          return json({ ok: true, mode: "email" }, 200, [
-            serializeCookie(request, "otp", token, OTP_TTL_SECONDS),
-          ]);
+          ({ methodId } = await sendEmailOtp(env, email));
         } catch (err) {
           return json({ error: err instanceof Error ? err.message : "Failed to send code." }, 502);
         }
+      } else {
+        code = randomSixDigitCode();
       }
 
-      const code = randomSixDigitCode();
-      if (provider === "resend") {
+      // Store salted OTP challenge strictly server-side (also enforces per-email rate limit)
+      const chRes = await userStub.fetch("https://index/auth/challenge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, provider, code, methodId }),
+      });
+      if (!chRes.ok) {
+        const errData = (await chRes.json().catch(() => ({}))) as { error?: string };
+        return json({ error: errData.error || "Could not create challenge." }, chRes.status);
+      }
+      const { challengeId } = (await chRes.json()) as { challengeId: string };
+
+      if (provider === "resend" && code) {
         try {
           await sendResendOtp(env, email, code);
         } catch (err) {
@@ -910,12 +1184,8 @@ export default {
         }
       }
 
-      const codeHash = await digest(`${email}:${code}`);
-      const token = await signToken(
-        { k: "otp", email, provider, codeHash },
-        secret,
-        OTP_TTL_SECONDS,
-      );
+      // Cookie carries ONLY an opaque server-side challengeId — NEVER a code or hash!
+      const token = await signToken({ k: "otp", email, challengeId }, secret, OTP_TTL_SECONDS);
       return json(
         provider === "development"
           ? { ok: true, mode: "development", devCode: code }
@@ -932,7 +1202,12 @@ export default {
       if (!otpCookie) return json({ error: "Please request a verification code first." }, 401);
 
       const challenge = await verifyToken(otpCookie, secret);
-      if (!challenge || challenge.k !== "otp" || typeof challenge.email !== "string") {
+      if (
+        !challenge ||
+        challenge.k !== "otp" ||
+        typeof challenge.email !== "string" ||
+        typeof challenge.challengeId !== "string"
+      ) {
         return json({ error: "Verification code expired. Please request a new one." }, 401);
       }
 
@@ -948,19 +1223,20 @@ export default {
       }
 
       const email = challenge.email.trim().toLowerCase();
-      if (challenge.provider === "stytch") {
-        const verified = await authenticateEmailOtp(
-          env,
-          String(challenge.methodId || ""),
-          code,
-          email,
+      const userStub = env.USER_INDEX.get(env.USER_INDEX.idFromName(email));
+      const verifyRes = await userStub.fetch("https://index/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challengeId: challenge.challengeId, email, code }),
+      });
+
+      if (!verifyRes.ok) {
+        const errData = (await verifyRes.json().catch(() => ({}))) as { error?: string };
+        return json(
+          { error: errData.error || "Invalid verification code." },
+          verifyRes.status,
+          verifyRes.status === 429 ? [serializeCookie(request, "otp", "", 0)] : [],
         );
-        if (!verified) return json({ error: "Invalid verification code." }, 401);
-      } else {
-        const expectedHash = await digest(`${email}:${code}`);
-        if (expectedHash !== challenge.codeHash) {
-          return json({ error: "Invalid verification code." }, 401);
-        }
       }
 
       const sessionToken = await signToken({ k: "session", email }, secret, SESSION_TTL_SECONDS);

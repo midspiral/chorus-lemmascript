@@ -9,17 +9,19 @@ powered by [`fugue-lemmascript`](https://github.com/midspiral/fugue-lemmascript)
 
 ```
 Browser (React 19 + Vite SPA)
-  ├─ FugueDoc (fugue-lemmascript — verified CRDT, 2,206 Dafny VCs, 0 axioms)
-  │    ├─ Real-time keystroke ops & local-only collaborative Undo / Redo
+  ├─ RoomClient (src/roomClient.ts — shared with MBT, backed by fugue-lemmascript)
+  │    ├─ Pre-welcome & duplicate-tab op re-IDing (enforces PairwiseCompatible)
   │    ├─ Dotted Version Vector delta sync on offline reconnect
   │    ├─ Tombstone-safe CursorAnchors for caret stability & live presence
-  │    └─ Local persistence via FugueDoc.save() / FugueDoc.load()
+  │    └─ Per-tab persistence in sessionStorage (survives reload; clears on tab close)
   ├─ WebSocket (/api/notes/:id/ws) ──▶ NoteRoom (SQLite Durable Object per note)
-  │    ├─ Canonical FugueDoc snapshot + member roles + monotonic replica IDs
-  │    ├─ Hibernatable WebSockets with attached presence & role re-checks
-  │    └─ Rejects unauthorized viewer/revoked writes & broadcasts rollback
+  │    ├─ Canonical FugueDoc snapshot + member roles + owned monotonic replica IDs
+  │    ├─ Enforces op.id.replica === socket.replicaId & active-socket uniqueness
+  │    ├─ Explicit rejection on viewer writes, replica mismatch, or oversized batches
+  │    └─ Preserves durable storage on load errors (never silently overwrites with empty doc)
   └─ WebSocket (/api/index/ws)     ──▶ UserIndex (SQLite Durable Object per user)
-       └─ Real-time sidebar push on create / rename / share / revoke / delete
+       ├─ Real-time sidebar push on create / rename / edit / share / revoke / delete
+       └─ Server-side salted, single-use, attempt-capped, rate-limited OTP challenges
 ```
 
 ## Principled Verification Division of Labor
@@ -33,18 +35,27 @@ zero mock servers or unused build-time proofs:
    Consistency, forward + backward non-interleaving, traversal bijection, and
    tombstone-safe `CursorAnchor` bijection.
 2. **Quint Protocol Model (`specs/room.qnt`):**
-   Models two collaborators (`alice` owner, `bob` collaborator) over WebSockets
-   with offline editing, DVV delta sync on reconnect, role downgrades
-   (`editor` ↔ `viewer`), and access revocation (3 deterministic scenarios +
-   1,000-trace simulation with 4 reachability witnesses).
-3. **Real-DO Model-Based Testing (`test/mbt.ts` via `lemmascript-quint/connect`):**
-   Replays Quint traces **directly against the real bundled Cloudflare Worker
-   and SQLite `NoteRoom` Durable Object in Miniflare** with real `WebSocket`s
-   and real `FugueDoc` clients — asserting bit-for-bit `FugueDoc.treesEqual`
-   convergence and zero unauthorized commits on every transition.
+   Models 3 sessions (`alice`, `bob1`, `bob2`) against one `NoteRoom` DO —
+   covering edit-before-welcome, duplicated-tab `sessionStorage` cloning,
+   offline DVV delta sync, role downgrades (`editor` ↔ `viewer`), and access
+   revocation, with non-vacuous invariants (`NoUnauthorizedCommitInv`,
+   `ConnectedSyncedInv`, `UniqueActiveReplicasInv`, `RevokedNotConnectedInv`).
+3. **Real-DO & Real-Client Model-Based Testing (`test/mbt.ts`):**
+   Replays 20 Quint traces (420 steps) **directly against the real bundled
+   Cloudflare Worker, SQLite `NoteRoom` DO, and production `RoomClient`
+   (`src/roomClient.ts`)** — asserting bit-for-bit `FugueDoc.treesEqual`
+   convergence, unique active replica IDs, and exact state parity on every step.
 4. **End-to-End Miniflare Integration Tests (`test/integration.test.ts`):**
-   Tests Email OTP auth (including cross-browser OTP replay rejection), live
-   `UserIndex` sidebar push, concurrent non-interleaving edits, offline DVV
-   delta sync, collaborative Undo/Redo, anchored caret stability, role
-   revocation, never-ownerless protection, and SQLite Durable Object restart
-   persistence.
+   Tests server-side OTP secrecy (no hash/salt in cookie, single-use, 5-attempt
+   cap, send rate limit), live `UserIndex` sidebar push, edit-before-welcome
+   convergence, duplicate-tab replica reassignment, replica-ID spoofing
+   rejection, oversized-batch rejection, offline DVV delta sync, collaborative
+   Undo, anchored caret stability, and SQLite DO restart persistence.
+
+## Scope
+
+- **Note size cap:** `NoteRoom` enforces a per-note node cap matching
+  `fugue-lemmascript`'s current performance profile (see
+  `fugue-lemmascript/README.md`).
+- **Offline persistence:** Unsynced offline edits persist across page reloads
+  within the same browser tab (`sessionStorage`).

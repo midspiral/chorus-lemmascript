@@ -1,13 +1,14 @@
 /**
- * Real-Durable-Object Model-Based Testing (`lemmascript-quint/connect`):
+ * Real-Durable-Object & Real-RoomClient Model-Based Testing (`lemmascript-quint/connect`):
  *
- * Replays Quint traces from `specs/room.qnt` directly against the REAL bundled
- * Cloudflare Worker + SQLite `NoteRoom` Durable Object in Miniflare with real
- * WebSockets and real `FugueDoc` instances (`fugue-lemmascript`), verifying:
- *   - Exact op-set equality between Quint spec and real `NoteRoom` + peer `FugueDoc`s
- *   - Bit-for-bit `FugueDoc.treesEqual` convergence whenever peers are synced
- *   - Offline Dotted Version Vector delta sync on reconnect
- *   - Viewer downgrade rejection & rollback + instant WebSocket revocation
+ * Replays Quint traces from `specs/room.qnt` directly against:
+ *   - The REAL bundled Cloudflare Worker + SQLite `NoteRoom` Durable Object in Miniflare
+ *   - Three REAL `RoomClient` instances (`src/roomClient.ts`, the exact sync controller
+ *     used by `src/App.tsx`): `alice`, `bob1`, and `bob2` (including edit-before-welcome
+ *     and duplicated-tab `sessionStorage` cloning via `RoomClient.load(bob1.save())`)
+ *
+ * Every observed state field in `getState()` comes strictly from the real `NoteRoom` DO
+ * and real `RoomClient` instances — zero shadow bookkeeping.
  */
 
 import assert from "node:assert/strict";
@@ -18,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import { FugueDoc, type FugueOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { NoteSummary, ServerRoomMessage } from "../src/protocol.js";
+import { RoomClient } from "../src/roomClient.js";
 
 async function loadConnect() {
   for (const dir of [
@@ -74,7 +76,10 @@ class WsInbox {
     this.ws.send(JSON.stringify(msg));
   }
 
-  async nextWhere(pred: (m: ServerRoomMessage) => boolean, timeoutMs = 4000): Promise<ServerRoomMessage> {
+  async nextWhere(
+    pred: (m: ServerRoomMessage) => boolean,
+    timeoutMs = 4000,
+  ): Promise<ServerRoomMessage> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       const idx = this.queue.findIndex(pred);
@@ -84,7 +89,10 @@ class WsInbox {
         throw new Error(`Timed out waiting for WS message (queued: ${JSON.stringify(this.queue)})`);
       }
       const msg = await new Promise<ServerRoomMessage>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Timed out waiting for WS message")), remaining);
+        const timer = setTimeout(
+          () => reject(new Error("Timed out waiting for WS message")),
+          remaining,
+        );
         this.waiters.push((m) => {
           clearTimeout(timer);
           resolve(m);
@@ -104,8 +112,25 @@ class WsInbox {
   }
 }
 
-const OP_TO_CHAR: Record<string, string> = { a1: "A", a2: "B", b1: "X", b2: "Y" };
-const CHAR_TO_OP: Record<string, string> = { A: "a1", B: "a2", X: "b1", Y: "b2" };
+type SessionId = "alice" | "bob1" | "bob2";
+const SESSIONS: SessionId[] = ["alice", "bob1", "bob2"];
+
+const OP_TO_CHAR: Record<string, string> = {
+  a1: "A",
+  a2: "B",
+  b1: "X",
+  b2: "Y",
+  c1: "P",
+  c2: "Q",
+};
+const CHAR_TO_OP: Record<string, string> = {
+  A: "a1",
+  B: "a2",
+  X: "b1",
+  Y: "b2",
+  P: "c1",
+  Q: "c2",
+};
 
 function textToOpSet(text: string): string[] {
   const ops = new Set<string>();
@@ -205,6 +230,7 @@ try {
     invariant: "RoomSafety",
     requiredActions: [
       "disconnect",
+      "duplicateBobTab",
       "reconnectAndSync",
       "edit",
       "setBobRole",
@@ -212,50 +238,80 @@ try {
     ],
     createDriver() {
       let noteId = "";
-      let aliceDoc = new FugueDoc(2);
-      let bobDoc = new FugueDoc(3);
-      let aliceReplicaId = 2;
-      let bobReplicaId = 3;
-      let provisionalReplica = 1000;
-      let aliceWs: WsInbox | null = null;
-      let bobWs: WsInbox | null = null;
-      let bobRole: "editor" | "viewer" | "none" = "editor";
-      let peerRejected = { alice: false, bob: false };
-
-      const connectPeer = async (peer: "alice" | "bob") => {
-        const jar = peer === "alice" ? aliceJar : bobJar;
-        const rep = peer === "alice" ? aliceReplicaId : bobReplicaId;
-        const qs = rep >= 2 ? `?replicaId=${rep}` : "";
-        const box = await openWs(jar, `/api/notes/${noteId}/ws${qs}`);
-        activeInboxes.add(box);
-        if (peer === "alice") aliceWs = box;
-        else bobWs = box;
-        return box;
+      let clients: Record<SessionId, RoomClient> = {
+        alice: new RoomClient(null),
+        bob1: new RoomClient(null),
+        bob2: new RoomClient(null),
       };
+      let sockets: Record<SessionId, WsInbox | null> = {
+        alice: null,
+        bob1: null,
+        bob2: null,
+      };
+      let serverRoleForBob: "editor" | "viewer" | "none" = "editor";
 
-      const closePeer = (peer: "alice" | "bob") => {
-        const box = peer === "alice" ? aliceWs : bobWs;
+      const jarFor = (s: SessionId) => (s === "alice" ? aliceJar : bobJar);
+
+      const closeSession = (s: SessionId) => {
+        const box = sockets[s];
         if (box) {
           box.close();
           activeInboxes.delete(box);
-          if (peer === "alice") aliceWs = null;
-          else bobWs = null;
+          sockets[s] = null;
         }
+        clients[s].onDisconnect();
       };
 
-      const syncBarrier = async (ws: WsInbox, doc: FugueDoc) => {
-        ws.send({ type: "sync", syncState: doc.getSyncState() });
+      const syncBarrier = async (ws: WsInbox, rc: RoomClient) => {
+        ws.send({ type: "sync", syncState: rc.getSyncStateForHandshake() });
         await ws.nextWhere((m) => m.type === "welcome");
+      };
+
+      const deliverBroadcastToConnectedPeers = async (sender: SessionId) => {
+        const otherConnected = SESSIONS.filter((p) => p !== sender && sockets[p] !== null);
+        if (otherConnected.length === 0) {
+          await syncBarrier(sockets[sender]!, clients[sender]);
+          return;
+        }
+        await Promise.all(
+          otherConnected.map(async (p) => {
+            const msg = (await sockets[p]!.nextWhere((m) => m.type === "ops")) as Extract<
+              ServerRoomMessage,
+              { type: "ops" }
+            >;
+            clients[p].onRemoteOps(msg.ops);
+          }),
+        );
+      };
+
+      const connectAndWelcome = async (s: SessionId) => {
+        const rc = clients[s];
+        const reqRep = rc.getAssignedReplicaId();
+        const qs = reqRep !== null ? `?replicaId=${reqRep}` : "";
+        const ws = await openWs(jarFor(s), `/api/notes/${noteId}/ws${qs}`);
+        activeInboxes.add(ws);
+        sockets[s] = ws;
+
+        ws.send({ type: "sync", syncState: rc.getSyncStateForHandshake() });
+        const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
+          ServerRoomMessage,
+          { type: "welcome" }
+        >;
+        const { opsToSend } = rc.onWelcome(welcome);
+        return { ws, opsToSend };
       };
 
       return {
         async step(action: string, picks: Record<string, unknown>) {
           if (action === "init") {
             closeAllInboxes();
-            aliceWs = null;
-            bobWs = null;
-            bobRole = "editor";
-            peerRejected = { alice: false, bob: false };
+            sockets = { alice: null, bob1: null, bob2: null };
+            clients = {
+              alice: new RoomClient(null),
+              bob1: new RoomClient(null),
+              bob2: new RoomClient(null),
+            };
+            serverRoleForBob = "editor";
 
             const created = (await (
               await api(aliceJar, "/api/notes", {
@@ -271,113 +327,54 @@ try {
             });
             assert.equal(inv.status, 200);
 
-            aliceWs = await openWs(aliceJar, `/api/notes/${noteId}/ws`);
-            activeInboxes.add(aliceWs);
-            aliceWs.send({ type: "sync", syncState: { vv: {}, dots: [], deleted: [] } });
-            const aw = (await aliceWs.nextWhere((m) => m.type === "welcome")) as Extract<
-              ServerRoomMessage,
-              { type: "welcome" }
-            >;
-            aliceReplicaId = aw.replicaId;
-            aliceDoc = new FugueDoc(aliceReplicaId);
-
-            bobWs = await openWs(bobJar, `/api/notes/${noteId}/ws`);
-            activeInboxes.add(bobWs);
-            bobWs.send({ type: "sync", syncState: { vv: {}, dots: [], deleted: [] } });
-            const bw = (await bobWs.nextWhere((m) => m.type === "welcome")) as Extract<
-              ServerRoomMessage,
-              { type: "welcome" }
-            >;
-            bobReplicaId = bw.replicaId;
-            bobDoc = new FugueDoc(bobReplicaId);
+            await connectAndWelcome("alice");
+            await connectAndWelcome("bob1");
+            // bob2 intentionally stays disconnected & unassigned (replicaId = null)!
             return;
           }
 
           if (action === "disconnect") {
-            const peer = String(picks.p) as "alice" | "bob";
-            closePeer(peer);
+            const s = String(picks.s) as SessionId;
+            closeSession(s);
+            return;
+          }
+
+          if (action === "duplicateBobTab") {
+            // Exact browser behavior: duplicated tab clones sessionStorage via save/load!
+            clients.bob2 = RoomClient.load(clients.bob1.save());
             return;
           }
 
           if (action === "edit") {
             const symOp = String(picks.op);
-            const peer: "alice" | "bob" = symOp.startsWith("a") ? "alice" : "bob";
+            const s: SessionId = symOp.startsWith("a")
+              ? "alice"
+              : symOp.startsWith("b")
+                ? "bob1"
+                : "bob2";
             const ch = OP_TO_CHAR[symOp];
-            const doc = peer === "alice" ? aliceDoc : bobDoc;
-            const ws = peer === "alice" ? aliceWs : bobWs;
-            const otherWs = peer === "alice" ? bobWs : aliceWs;
-            const otherDoc = peer === "alice" ? bobDoc : aliceDoc;
-
-            // Insert at index 0 to stress concurrent edits at identical cursor!
-            const ops = doc.insert(0, ch);
-            if (ws) {
-              peerRejected[peer] = false;
-              ws.send({ type: "ops", ops });
-              if (otherWs) {
-                const broadcast = (await otherWs.nextWhere((m) => m.type === "ops")) as Extract<
-                  ServerRoomMessage,
-                  { type: "ops" }
-                >;
-                otherDoc.applyRemoteOps(broadcast.ops);
-              } else {
-                await syncBarrier(ws, doc);
-              }
+            const { opsToSend } = clients[s].insert(0, ch);
+            if (opsToSend.length > 0 && sockets[s]) {
+              sockets[s]!.send({ type: "ops", ops: opsToSend });
+              await deliverBroadcastToConnectedPeers(s);
             }
             return;
           }
 
           if (action === "reconnectAndSync") {
-            const peer = String(picks.p) as "alice" | "bob";
-            const doc = peer === "alice" ? aliceDoc : bobDoc;
-            const otherWs = peer === "alice" ? bobWs : aliceWs;
-            const otherDoc = peer === "alice" ? bobDoc : aliceDoc;
+            const s = String(picks.s) as SessionId;
+            const { ws, opsToSend } = await connectAndWelcome(s);
+            if (opsToSend.length === 0) return;
 
-            const ws = await connectPeer(peer);
-            ws.send({ type: "sync", syncState: doc.getSyncState() });
-            const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
-              ServerRoomMessage,
-              { type: "welcome" }
-            >;
-
-            // Adopt fresh server-assigned replicaId if prior replicaId was burned on revocation
-            if (peer === "bob" && welcome.replicaId !== bobDoc.replicaId) {
-              bobReplicaId = welcome.replicaId;
-              const rebuilt = new FugueDoc(bobReplicaId);
-              rebuilt.applyRemoteOps(bobDoc.getOpLog());
-              bobDoc = rebuilt;
-            }
-            const curDoc = peer === "alice" ? aliceDoc : bobDoc;
-
-            if (welcome.delta.length > 0) {
-              curDoc.applyDelta(welcome.delta);
-            }
-            const unsent = curDoc.exportDelta(welcome.serverSyncState);
-            if (unsent.length === 0) {
-              peerRejected[peer] = false;
-              return;
-            }
-
-            ws.send({ type: "ops", ops: unsent });
-            if (peer === "bob" && bobRole === "viewer") {
+            ws.send({ type: "ops", ops: opsToSend });
+            if (s !== "alice" && serverRoleForBob === "viewer") {
               const rej = (await ws.nextWhere((m) => m.type === "rejected")) as Extract<
                 ServerRoomMessage,
                 { type: "rejected" }
               >;
-              const fresh = new FugueDoc(bobReplicaId);
-              fresh.applyRemoteOps(rej.fullOps);
-              bobDoc = fresh;
-              peerRejected.bob = true;
+              clients[s].onRejected(rej);
             } else {
-              peerRejected[peer] = false;
-              if (otherWs) {
-                const broadcast = (await otherWs.nextWhere((m) => m.type === "ops")) as Extract<
-                  ServerRoomMessage,
-                  { type: "ops" }
-                >;
-                otherDoc.applyRemoteOps(broadcast.ops);
-              } else {
-                await syncBarrier(ws, curDoc);
-              }
+              await deliverBroadcastToConnectedPeers(s);
             }
             return;
           }
@@ -389,7 +386,7 @@ try {
               body: JSON.stringify({ email: "bob@example.com", role }),
             });
             assert.equal(res.status, 200);
-            bobRole = role;
+            serverRoleForBob = role;
             return;
           }
 
@@ -400,15 +397,18 @@ try {
               { method: "DELETE" },
             );
             assert.equal(res.status, 200);
-            bobRole = "none";
-            if (bobWs) {
-              await bobWs.nextWhere((m) => m.type === "rejected");
+            serverRoleForBob = "none";
+            // Only currently connected Bob tabs receive `{ type: "rejected", myRole: null }`!
+            // Offline Bob tabs keep their local state (exact real App.tsx behavior!).
+            for (const tab of ["bob1", "bob2"] as const) {
+              if (sockets[tab]) {
+                const rej = (await sockets[tab]!.nextWhere(
+                  (m) => m.type === "rejected",
+                )) as Extract<ServerRoomMessage, { type: "rejected" }>;
+                clients[tab].onRejected(rej);
+                closeSession(tab);
+              }
             }
-            closePeer("bob");
-            // Burn Bob's old replica ID (matches NoteRoom's minReplicaByEmail + App.tsx sessionStorage clear)
-            bobReplicaId = 0;
-            bobDoc = new FugueDoc(++provisionalReplica);
-            peerRejected.bob = true;
             return;
           }
         },
@@ -426,54 +426,63 @@ try {
           serverDoc.applyRemoteOps(serverData.ops);
 
           const serverOps = textToOpSet(serverData.text);
-          const aliceOps = textToOpSet(aliceDoc.toString());
-          const bobOps = textToOpSet(bobDoc.toString());
+          const peerOps = {
+            alice: textToOpSet(clients.alice.getText()),
+            bob1: textToOpSet(clients.bob1.getText()),
+            bob2: textToOpSet(clients.bob2.getText()),
+          };
 
-          // Strong Eventual Consistency check: bit-for-bit canonical Fugue tree identity!
-          if (JSON.stringify(aliceOps) === JSON.stringify(serverOps)) {
-            assert.equal(
-              FugueDoc.treesEqual(aliceDoc, serverDoc),
-              true,
-              "Alice Fugue tree diverged from real NoteRoom DO!",
-            );
-          }
-          if (JSON.stringify(bobOps) === JSON.stringify(serverOps) && bobRole !== "none") {
-            assert.equal(
-              FugueDoc.treesEqual(bobDoc, serverDoc),
-              true,
-              "Bob Fugue tree diverged from real NoteRoom DO!",
-            );
+          // Bit-for-bit Fugue tree convergence check for every connected session!
+          for (const s of SESSIONS) {
+            if (clients[s].isConnected()) {
+              assert.equal(
+                FugueDoc.treesEqual(clients[s].getDoc(), serverDoc),
+                true,
+                `Connected session ${s} Fugue tree diverged from real NoteRoom DO!`,
+              );
+            }
           }
 
           const realBobMember = serverData.note.members.find((m) => m.email === "bob@example.com");
           return {
             serverOps,
             bobRole: realBobMember ? realBobMember.role : "none",
-            connected: { alice: aliceWs !== null, bob: bobWs !== null },
-            peerOps: { alice: aliceOps, bob: bobOps },
-            peerRejected: { alice: peerRejected.alice, bob: peerRejected.bob },
+            connected: {
+              alice: clients.alice.isConnected(),
+              bob1: clients.bob1.isConnected(),
+              bob2: clients.bob2.isConnected(),
+            },
+            replicaId: {
+              alice: clients.alice.getAssignedReplicaId() ?? 0,
+              bob1: clients.bob1.getAssignedReplicaId() ?? 0,
+              bob2: clients.bob2.getAssignedReplicaId() ?? 0,
+            },
+            peerOps,
           };
         },
       };
     },
     extractSpecState(decoded: Record<string, unknown>) {
       const connected = getVar(decoded, "connected");
+      const replicaId = getVar(decoded, "replicaId");
       const peerOps = getVar(decoded, "peerOps");
-      const peerRejected = getVar(decoded, "peerRejected");
       return {
         serverOps: toSortedArray(getVar(decoded, "serverOps")),
         bobRole: String(getVar(decoded, "bobRole")),
         connected: {
           alice: Boolean(mapGet<boolean>(connected, "alice")),
-          bob: Boolean(mapGet<boolean>(connected, "bob")),
+          bob1: Boolean(mapGet<boolean>(connected, "bob1")),
+          bob2: Boolean(mapGet<boolean>(connected, "bob2")),
+        },
+        replicaId: {
+          alice: Number(mapGet(replicaId, "alice")),
+          bob1: Number(mapGet(replicaId, "bob1")),
+          bob2: Number(mapGet(replicaId, "bob2")),
         },
         peerOps: {
           alice: toSortedArray(mapGet(peerOps, "alice")),
-          bob: toSortedArray(mapGet(peerOps, "bob")),
-        },
-        peerRejected: {
-          alice: Boolean(mapGet<boolean>(peerRejected, "alice")),
-          bob: Boolean(mapGet<boolean>(peerRejected, "bob")),
+          bob1: toSortedArray(mapGet(peerOps, "bob1")),
+          bob2: toSortedArray(mapGet(peerOps, "bob2")),
         },
       };
     },
@@ -481,7 +490,7 @@ try {
 
   closeAllInboxes();
   console.log(
-    `Chorus real-DO MBT passed: ${result.tracesReplayed} traces / ${result.totalSteps} steps replayed directly against real SQLite NoteRoom DO + FugueDocs!`,
+    `Chorus real-DO + real-RoomClient MBT passed: ${result.tracesReplayed} traces / ${result.totalSteps} steps!`,
   );
   console.log("Action coverage:", result.actionCounts);
 } finally {

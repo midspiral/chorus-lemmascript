@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { applyTextDiff, FugueDoc, type FugueOp } from "fugue-lemmascript";
+import type { FugueOp } from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
   isValidEmail,
@@ -10,6 +10,7 @@ import {
   type Role,
   type ServerRoomMessage,
 } from "./protocol";
+import { RoomClient } from "./roomClient";
 
 const THEME_KEY = "chorus_theme_cf";
 const MOBILE_MEDIA = "(max-width: 780px)";
@@ -265,60 +266,55 @@ export function App() {
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
-  const docRef = useRef<FugueDoc | null>(null);
+  const clientRef = useRef<RoomClient | null>(null);
   const roomWsRef = useRef<WebSocket | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
 
   const storageKey = useCallback(
-    (noteId: string) => `chorus_doc_${noteId}_${email ?? ""}`,
-    [email],
-  );
-  const replicaKey = useCallback(
-    (noteId: string) => `chorus_rep_${noteId}_${email ?? ""}`,
+    (noteId: string) => `chorus_room_v2_${noteId}_${email ?? ""}`,
     [email],
   );
 
-  const persistLocalDoc = useCallback(
-    (noteId: string, doc: FugueDoc) => {
+  const persistLocalClient = useCallback(
+    (noteId: string, rc: RoomClient) => {
       try {
-        sessionStorage.setItem(storageKey(noteId), doc.save());
-        sessionStorage.setItem(replicaKey(noteId), String(doc.replicaId));
+        sessionStorage.setItem(storageKey(noteId), rc.save());
       } catch {
         // ignore quota errors
       }
     },
-    [replicaKey, storageKey],
+    [storageKey],
   );
 
-  const syncUiFromDoc = useCallback(() => {
-    const doc = docRef.current;
-    setDocText(doc ? doc.toString() : "");
-    setCanUndo(doc ? doc.canUndo() : false);
-    setCanRedo(doc ? doc.canRedo() : false);
+  const syncUiFromClient = useCallback(() => {
+    const rc = clientRef.current;
+    setDocText(rc ? rc.getText() : "");
+    setCanUndo(rc ? rc.canUndo() : false);
+    setCanRedo(rc ? rc.canRedo() : false);
   }, []);
 
   /**
-   * Apply remote Fugue ops while preserving the user's textarea caret via
+   * Apply a remote RoomClient update while preserving the user's textarea caret via
    * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
    */
-  const applyRemoteWithAnchoredCaret = useCallback(
-    (noteId: string, ops: FugueOp[]) => {
-      const doc = docRef.current;
-      if (!doc || ops.length === 0) return;
+  const runWithAnchoredCaret = useCallback(
+    (noteId: string, mutate: (rc: RoomClient) => void) => {
+      const rc = clientRef.current;
+      if (!rc) return;
       const el = textareaRef.current;
       const focused = el && document.activeElement === el;
-      const startAnchor = focused ? doc.createAnchor(el.selectionStart, "right") : null;
-      const endAnchor = focused ? doc.createAnchor(el.selectionEnd, "right") : null;
+      const startAnchor = focused ? rc.createAnchor(el.selectionStart, "right") : null;
+      const endAnchor = focused ? rc.createAnchor(el.selectionEnd, "right") : null;
 
-      doc.applyRemoteOps(ops);
-      persistLocalDoc(noteId, doc);
-      syncUiFromDoc();
+      mutate(rc);
+      persistLocalClient(noteId, rc);
+      syncUiFromClient();
 
       if (focused && startAnchor && endAnchor) {
-        const nextStart = doc.resolveAnchor(startAnchor);
-        const nextEnd = doc.resolveAnchor(endAnchor);
+        const nextStart = rc.resolveAnchor(startAnchor);
+        const nextEnd = rc.resolveAnchor(endAnchor);
         requestAnimationFrame(() => {
           if (textareaRef.current && document.activeElement === textareaRef.current) {
             textareaRef.current.setSelectionRange(nextStart, nextEnd);
@@ -326,7 +322,7 @@ export function App() {
         });
       }
     },
-    [persistLocalDoc, syncUiFromDoc],
+    [persistLocalClient, syncUiFromClient],
   );
 
   // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
@@ -393,32 +389,32 @@ export function App() {
     };
   }, [email]);
 
-  // ── Load local FugueDoc snapshot when selected note changes ───────────────
+  // ── Load local RoomClient snapshot when selected note changes ─────────────
   useEffect(() => {
     setPeers([]);
     if (!email || !selectedId) {
-      docRef.current = null;
-      syncUiFromDoc();
+      clientRef.current = null;
+      syncUiFromClient();
       return;
     }
     try {
       const saved = sessionStorage.getItem(storageKey(selectedId));
       if (saved) {
-        docRef.current = FugueDoc.load(saved);
-        syncUiFromDoc();
+        clientRef.current = RoomClient.load(saved);
+        syncUiFromClient();
         return;
       }
     } catch {
       // ignore corrupt local snapshot
     }
-    const cachedReplica = Number(sessionStorage.getItem(replicaKey(selectedId)) || "0");
-    docRef.current = new FugueDoc(cachedReplica >= 2 ? cachedReplica : 2);
-    syncUiFromDoc();
-  }, [email, replicaKey, selectedId, storageKey, syncUiFromDoc]);
+    clientRef.current = new RoomClient(null);
+    syncUiFromClient();
+  }, [email, selectedId, storageKey, syncUiFromClient]);
 
   // ── Live NoteRoom WebSocket + Dotted Version Vector Delta Sync ────────────
   useEffect(() => {
     if (!email || !selectedId || !online) {
+      clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
       roomWsRef.current = null;
       setWsConnected(false);
@@ -432,20 +428,22 @@ export function App() {
 
     const connect = () => {
       if (closed) return;
-      const hasSavedDoc = Boolean(sessionStorage.getItem(storageKey(noteId)));
-      const cachedReplica = hasSavedDoc
-        ? Number(sessionStorage.getItem(replicaKey(noteId)) || "0")
-        : 0;
-      const qs = cachedReplica >= 2 ? `?replicaId=${cachedReplica}` : "";
+      const rc = clientRef.current ?? new RoomClient(null);
+      clientRef.current = rc;
+      const assigned = rc.getAssignedReplicaId();
+      const qs = assigned !== null ? `?replicaId=${assigned}` : "";
       const ws = new WebSocket(`${wsOrigin()}/api/notes/${encodeURIComponent(noteId)}/ws${qs}`);
       roomWsRef.current = ws;
 
       ws.onopen = () => {
         if (closed) return;
         setWsConnected(true);
-        const doc = docRef.current ?? new FugueDoc(cachedReplica >= 2 ? cachedReplica : 2);
-        docRef.current = doc;
-        const msg: ClientRoomMessage = { type: "sync", syncState: doc.getSyncState() };
+        const cur = clientRef.current ?? new RoomClient(null);
+        clientRef.current = cur;
+        const msg: ClientRoomMessage = {
+          type: "sync",
+          syncState: cur.getSyncStateForHandshake(),
+        };
         ws.send(JSON.stringify(msg));
       };
 
@@ -459,31 +457,15 @@ export function App() {
         }
 
         if (msg.type === "welcome") {
-          // Ensure local FugueDoc uses the server-assigned unique replicaId
-          let doc = docRef.current;
-          if (!doc || doc.replicaId !== msg.replicaId) {
-            const rebuilt = new FugueDoc(msg.replicaId);
-            if (doc) rebuilt.applyRemoteOps(doc.getOpLog());
-            doc = rebuilt;
-            docRef.current = doc;
-          }
-          sessionStorage.setItem(replicaKey(noteId), String(msg.replicaId));
-
-          // 1. Apply only missing ops from server (with anchored caret preservation)
-          if (msg.delta.length > 0) {
-            applyRemoteWithAnchoredCaret(noteId, msg.delta);
-          } else {
-            persistLocalDoc(noteId, doc);
-            syncUiFromDoc();
-          }
-
-          // 2. Push only ops the server is missing (offline reconnect DVV delta!)
-          const localDelta = doc.exportDelta(msg.serverSyncState);
-          if (localDelta.length > 0 && ws.readyState === WebSocket.OPEN) {
-            const out: ClientRoomMessage = { type: "ops", ops: localDelta };
+          let opsToSend: FugueOp[] = [];
+          runWithAnchoredCaret(noteId, (rc) => {
+            const res = rc.onWelcome(msg);
+            opsToSend = res.opsToSend;
+          });
+          if (opsToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
+            const out: ClientRoomMessage = { type: "ops", ops: opsToSend };
             ws.send(JSON.stringify(out));
           }
-
           setPeers(msg.peers);
           setNotes((prev) =>
             prev.map((n) => {
@@ -498,7 +480,7 @@ export function App() {
         }
 
         if (msg.type === "ops") {
-          applyRemoteWithAnchoredCaret(noteId, msg.ops);
+          runWithAnchoredCaret(noteId, (rc) => rc.onRemoteOps(msg.ops));
           return;
         }
 
@@ -522,21 +504,19 @@ export function App() {
 
         if (msg.type === "rejected") {
           setNotice({ kind: "denied", text: msg.reason });
-          if (msg.myRole === null) {
-            // Access revoked — remove local snapshot & burn cached replica ID
-            try {
-              sessionStorage.removeItem(storageKey(noteId));
-              sessionStorage.removeItem(replicaKey(noteId));
-            } catch {
-              // ignore
+          const rc = clientRef.current;
+          if (rc) {
+            rc.onRejected(msg);
+            if (msg.myRole === null) {
+              try {
+                sessionStorage.removeItem(storageKey(noteId));
+              } catch {
+                // ignore
+              }
+            } else {
+              persistLocalClient(noteId, rc);
             }
-          } else if (docRef.current) {
-            // Downgraded to viewer — rebuild doc strictly from canonical server ops
-            const fresh = new FugueDoc(docRef.current.replicaId);
-            fresh.applyRemoteOps(msg.fullOps);
-            docRef.current = fresh;
-            persistLocalDoc(noteId, fresh);
-            syncUiFromDoc();
+            syncUiFromClient();
           }
           return;
         }
@@ -544,7 +524,6 @@ export function App() {
         if (msg.type === "deleted") {
           try {
             sessionStorage.removeItem(storageKey(noteId));
-            sessionStorage.removeItem(replicaKey(noteId));
           } catch {
             // ignore
           }
@@ -556,6 +535,7 @@ export function App() {
         if (roomWsRef.current === ws) {
           roomWsRef.current = null;
           setWsConnected(false);
+          clientRef.current?.onDisconnect();
         }
         if (!closed && online) {
           retryTimer = window.setTimeout(connect, 1200);
@@ -568,19 +548,19 @@ export function App() {
     return () => {
       closed = true;
       if (retryTimer) window.clearTimeout(retryTimer);
+      clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
       roomWsRef.current = null;
       setWsConnected(false);
     };
   }, [
-    applyRemoteWithAnchoredCaret,
     email,
     online,
-    persistLocalDoc,
-    replicaKey,
+    persistLocalClient,
+    runWithAnchoredCaret,
     selectedId,
     storageKey,
-    syncUiFromDoc,
+    syncUiFromClient,
   ]);
 
   // Keyboard shortcuts: Cmd/Ctrl + \ toggles sidebar
@@ -595,23 +575,23 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const sendLocalOps = (ops: FugueOp[]) => {
-    if (!selectedId || !docRef.current || ops.length === 0) return;
-    persistLocalDoc(selectedId, docRef.current);
-    syncUiFromDoc();
+  const flushLocalResult = (opsToSend: FugueOp[]) => {
+    if (!selectedId || !clientRef.current) return;
+    persistLocalClient(selectedId, clientRef.current);
+    syncUiFromClient();
     const ws = roomWsRef.current;
-    if (online && ws && ws.readyState === WebSocket.OPEN) {
-      const msg: ClientRoomMessage = { type: "ops", ops };
+    if (online && opsToSend.length > 0 && ws && ws.readyState === WebSocket.OPEN) {
+      const msg: ClientRoomMessage = { type: "ops", ops: opsToSend };
       ws.send(JSON.stringify(msg));
     }
   };
 
   const sendCursorAnchor = () => {
-    const doc = docRef.current;
+    const rc = clientRef.current;
     const el = textareaRef.current;
     const ws = roomWsRef.current;
-    if (!doc || !el || !online || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const anchor = doc.createAnchor(el.selectionStart, "right");
+    if (!rc || !el || !online || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const anchor = rc.createAnchor(el.selectionStart, "right");
     const msg: ClientRoomMessage = { type: "cursor", anchor };
     ws.send(JSON.stringify(msg));
   };
@@ -890,7 +870,9 @@ export function App() {
                   <div className="avatar-stack">
                     {liveRemotePeers.slice(0, 4).map((p) => {
                       const pos =
-                        p.anchor && docRef.current ? docRef.current.resolveAnchor(p.anchor) : null;
+                        p.anchor && clientRef.current
+                          ? clientRef.current.resolveAnchor(p.anchor)
+                          : null;
                       return (
                         <span
                           key={p.email}
@@ -1029,9 +1011,9 @@ export function App() {
                     onKeyUp={sendCursorAnchor}
                     onClick={sendCursorAnchor}
                     onChange={(e) => {
-                      if (!docRef.current) return;
-                      const ops = applyTextDiff(docRef.current, e.target.value);
-                      if (ops.length > 0) sendLocalOps(ops);
+                      if (!clientRef.current) return;
+                      const { opsToSend } = clientRef.current.applyLocalText(e.target.value);
+                      flushLocalResult(opsToSend);
                       sendCursorAnchor();
                     }}
                   />
@@ -1063,7 +1045,9 @@ export function App() {
               {canUndo && (
                 <button
                   className="ghost-text-btn"
-                  onClick={() => docRef.current && sendLocalOps(docRef.current.undo())}
+                  onClick={() =>
+                    clientRef.current && flushLocalResult(clientRef.current.undo().opsToSend)
+                  }
                 >
                   Undo
                 </button>
@@ -1071,7 +1055,9 @@ export function App() {
               {canRedo && (
                 <button
                   className="ghost-text-btn"
-                  onClick={() => docRef.current && sendLocalOps(docRef.current.redo())}
+                  onClick={() =>
+                    clientRef.current && flushLocalResult(clientRef.current.redo().opsToSend)
+                  }
                 >
                   Redo
                 </button>
