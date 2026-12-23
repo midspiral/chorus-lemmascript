@@ -14,8 +14,6 @@ cp .dev.vars.example .dev.vars   # keyless local Email OTP on 127.0.0.1
 npm run dev
 ```
 
-Open two browser windows (or a normal + incognito window) at `http://127.0.0.1:5176`, sign in as two different emails using the local 6-digit dev code, create a note, and share it by email. Click the cloud icon in the header to test offline editing and Dotted Version Vector delta merge on reconnect.
-
 ## Deploy to Cloudflare
 
 ```sh
