@@ -4,8 +4,9 @@
  * Replays Quint traces from `specs/room.qnt` directly against:
  *   - The REAL bundled Cloudflare Worker + SQLite `NoteRoom` Durable Object in Miniflare
  *   - Three REAL `RoomClient` instances (`src/roomClient.ts`, the exact sync controller
- *     used by `src/App.tsx`): `alice`, `bob1`, and `bob2` (including edit-before-welcome
- *     and duplicated-tab `sessionStorage` cloning via `RoomClient.load(bob1.save())`)
+ *     used by `src/App.tsx`): `alice`, `bob1`, and `bob2` (exercising edit-before-welcome,
+ *     duplicated-tab `sessionStorage` cloning, silent connection drop with in-flight edits,
+ *     viewer rollback + reconnect, and revocation).
  *
  * Every observed state field in `getState()` comes strictly from the real `NoteRoom` DO
  * and real `RoomClient` instances — zero shadow bookkeeping.
@@ -155,6 +156,8 @@ function mapGet<T>(m: unknown, key: string): T {
   return (m as Record<string, T>)[key];
 }
 
+const nTraces = Number(process.env.MBT_TRACES ?? "150");
+
 // Boot ONE real Miniflare instance with SQLite Durable Objects for all MBT traces
 const dir = mkdtempSync(join(tmpdir(), "chorus-mbt-"));
 const mf = new Miniflare({
@@ -225,11 +228,12 @@ try {
   const result = await runQuintMBT({
     spec: "specs/room.qnt",
     main: "room_protocol",
-    nTraces: 20,
+    nTraces,
     maxSteps: 20,
     invariant: "RoomSafety",
     requiredActions: [
       "disconnect",
+      "dropConnectionSilently",
       "duplicateBobTab",
       "reconnectAndSync",
       "edit",
@@ -239,9 +243,9 @@ try {
     createDriver() {
       let noteId = "";
       let clients: Record<SessionId, RoomClient> = {
-        alice: new RoomClient(null),
-        bob1: new RoomClient(null),
-        bob2: new RoomClient(null),
+        alice: new RoomClient(),
+        bob1: new RoomClient(),
+        bob2: new RoomClient(),
       };
       let sockets: Record<SessionId, WsInbox | null> = {
         alice: null,
@@ -252,43 +256,43 @@ try {
 
       const jarFor = (s: SessionId) => (s === "alice" ? aliceJar : bobJar);
 
-      const closeSession = (s: SessionId) => {
+      const closeSocketOnly = (s: SessionId) => {
         const box = sockets[s];
         if (box) {
           box.close();
           activeInboxes.delete(box);
           sockets[s] = null;
         }
+      };
+
+      const closeSession = (s: SessionId) => {
+        closeSocketOnly(s);
         clients[s].onDisconnect();
       };
 
-      const syncBarrier = async (ws: WsInbox, rc: RoomClient) => {
-        ws.send({ type: "sync", syncState: rc.getSyncStateForHandshake() });
-        await ws.nextWhere((m) => m.type === "welcome");
-      };
+      const awaitAckAndBroadcasts = async (sender: SessionId) => {
+        const ackPromise = sockets[sender]!
+          .nextWhere((m) => m.type === "ack")
+          .then((m) => {
+            const ack = m as Extract<ServerRoomMessage, { type: "ack" }>;
+            clients[sender].onAck(ack.keys);
+          });
 
-      const deliverBroadcastToConnectedPeers = async (sender: SessionId) => {
         const otherConnected = SESSIONS.filter((p) => p !== sender && sockets[p] !== null);
-        if (otherConnected.length === 0) {
-          await syncBarrier(sockets[sender]!, clients[sender]);
-          return;
-        }
-        await Promise.all(
-          otherConnected.map(async (p) => {
-            const msg = (await sockets[p]!.nextWhere((m) => m.type === "ops")) as Extract<
-              ServerRoomMessage,
-              { type: "ops" }
-            >;
-            clients[p].onRemoteOps(msg.ops);
-          }),
-        );
+        const peerPromises = otherConnected.map(async (p) => {
+          const msg = (await sockets[p]!.nextWhere((m) => m.type === "ops")) as Extract<
+            ServerRoomMessage,
+            { type: "ops" }
+          >;
+          clients[p].onRemoteOps(msg.ops);
+        });
+
+        await Promise.all([ackPromise, ...peerPromises]);
       };
 
       const connectAndWelcome = async (s: SessionId) => {
         const rc = clients[s];
-        const reqRep = rc.getAssignedReplicaId();
-        const qs = reqRep !== null ? `?replicaId=${reqRep}` : "";
-        const ws = await openWs(jarFor(s), `/api/notes/${noteId}/ws${qs}`);
+        const ws = await openWs(jarFor(s), `/api/notes/${noteId}/ws`);
         activeInboxes.add(ws);
         sockets[s] = ws;
 
@@ -307,9 +311,9 @@ try {
             closeAllInboxes();
             sockets = { alice: null, bob1: null, bob2: null };
             clients = {
-              alice: new RoomClient(null),
-              bob1: new RoomClient(null),
-              bob2: new RoomClient(null),
+              alice: new RoomClient(),
+              bob1: new RoomClient(),
+              bob2: new RoomClient(),
             };
             serverRoleForBob = "editor";
 
@@ -339,6 +343,23 @@ try {
             return;
           }
 
+          if (action === "dropConnectionSilently") {
+            const symOp = String(picks.op);
+            const s: SessionId = symOp.startsWith("a")
+              ? "alice"
+              : symOp.startsWith("b")
+                ? "bob1"
+                : "bob2";
+            // Drop socket silently BEFORE RoomClient learns it is offline!
+            closeSocketOnly(s);
+            // Client still thinks it is connected -> produces in-flight ops that never reach server
+            const { opsToSend } = clients[s].insert(0, OP_TO_CHAR[symOp]);
+            assert.ok(opsToSend.length > 0);
+            // Now client notices the disconnect
+            clients[s].onDisconnect();
+            return;
+          }
+
           if (action === "duplicateBobTab") {
             // Exact browser behavior: duplicated tab clones sessionStorage via save/load!
             clients.bob2 = RoomClient.load(clients.bob1.save());
@@ -356,7 +377,7 @@ try {
             const { opsToSend } = clients[s].insert(0, ch);
             if (opsToSend.length > 0 && sockets[s]) {
               sockets[s]!.send({ type: "ops", ops: opsToSend });
-              await deliverBroadcastToConnectedPeers(s);
+              await awaitAckAndBroadcasts(s);
             }
             return;
           }
@@ -373,8 +394,10 @@ try {
                 { type: "rejected" }
               >;
               clients[s].onRejected(rej);
+              // Matches App.tsx: close socket on rejection so next connect gets a fresh replicaId
+              closeSession(s);
             } else {
-              await deliverBroadcastToConnectedPeers(s);
+              await awaitAckAndBroadcasts(s);
             }
             return;
           }

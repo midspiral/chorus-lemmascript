@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
-import { FugueDoc, type CursorAnchor, type FugueOp, type SyncState } from "fugue-lemmascript";
+import { canApplyOp, FugueDoc, type CursorAnchor, type FugueOp, type SyncState } from "fugue-lemmascript";
 import {
   colorForEmail,
+  fugueOpKey,
   isValidEmail,
   type ClientRoomMessage,
   type NoteMember,
@@ -23,11 +24,13 @@ export interface Env extends StytchConfig, ResendConfig {
 
 const MAX_BYTES = 512_000;
 const MAX_OPS_PER_MSG = 4_000;
-// Guard against recursive tree-traversal stack overflow in fugue-lemmascript v0.1
+// Stopgap guard against recursive tree-traversal stack overflow in fugue-lemmascript v0.1
 const MAX_DOC_NODES = 1_800;
 const OTP_TTL_SECONDS = 10 * 60;
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_RATE_LIMIT_MAX = 5;
+const OTP_RATE_LIMIT_PAIR_MAX = 5; // per (ip, email) / 10 min
+const OTP_RATE_LIMIT_EMAIL_MAX = 15; // per email across all IPs / 10 min
+const OTP_RATE_LIMIT_IP_MAX = 20; // per IP across all emails / 10 min
 const OTP_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DEV_FALLBACK_SECRET = "chorus-local-dev-secret-not-for-production";
@@ -78,6 +81,14 @@ function randomId(prefix = "n"): string {
   const bytes = new Uint8Array(10);
   crypto.getRandomValues(bytes);
   return prefix + Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+}
+
+function clientIp(request: Request): string {
+  return (
+    request.headers.get("CF-Connecting-IP")?.trim() ||
+    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+    "loopback"
+  );
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -276,7 +287,7 @@ function isValidAnchor(x: unknown): x is CursorAnchor {
   return isValidFugueId(o.id) && (o.bias === "left" || o.bias === "right");
 }
 
-// ── Durable Object 1: UserIndex (per-email live sidebar + server-side OTP) ──
+// ── Durable Object 1: UserIndex (per-email sidebar + OTP + IP rate limits) ──
 
 interface OtpChallenge {
   id: string;
@@ -292,19 +303,22 @@ interface OtpChallenge {
 export class UserIndex extends DurableObject<Env> {
   private notes: Record<string, NoteSummary> = {};
   private otpChallenges: Record<string, OtpChallenge> = {};
-  private otpSendTimestamps: number[] = [];
+  private otpSendsByIp: Record<string, number[]> = {};
+  private ipRateHits: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const [savedNotes, savedChallenges, savedSends] = await Promise.all([
+      const [savedNotes, savedChallenges, savedSendsByIp, savedIpHits] = await Promise.all([
         ctx.storage.get<Record<string, NoteSummary>>("notes"),
         ctx.storage.get<Record<string, OtpChallenge>>("otpChallenges"),
-        ctx.storage.get<number[]>("otpSendTimestamps"),
+        ctx.storage.get<Record<string, number[]>>("otpSendsByIp"),
+        ctx.storage.get<number[]>("ipRateHits"),
       ]);
       if (savedNotes) this.notes = savedNotes;
       if (savedChallenges) this.otpChallenges = savedChallenges;
-      if (savedSends) this.otpSendTimestamps = savedSends;
+      if (savedSendsByIp) this.otpSendsByIp = savedSendsByIp;
+      if (savedIpHits) this.ipRateHits = savedIpHits;
     });
   }
 
@@ -312,9 +326,12 @@ export class UserIndex extends DurableObject<Env> {
     for (const [id, ch] of Object.entries(this.otpChallenges)) {
       if (ch.expiresAt <= now) delete this.otpChallenges[id];
     }
-    this.otpSendTimestamps = this.otpSendTimestamps.filter(
-      (ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS,
-    );
+    for (const [ipKey, list] of Object.entries(this.otpSendsByIp)) {
+      const fresh = list.filter((ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS);
+      if (fresh.length === 0) delete this.otpSendsByIp[ipKey];
+      else this.otpSendsByIp[ipKey] = fresh;
+    }
+    this.ipRateHits = this.ipRateHits.filter((ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS);
   }
 
   private sortedNotes(): NoteSummary[] {
@@ -374,7 +391,50 @@ export class UserIndex extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // ── Server-side OTP Challenge Creation (rate-limited, salted) ──
+    // ── Per-IP Rate Limit Check (called on `ip:<hash>` DO instance BEFORE any email send) ──
+    if (request.method === "POST" && url.pathname === "/auth/rate-ip") {
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        const now = Date.now();
+        this.pruneExpiredOtp(now);
+        if (this.ipRateHits.length >= OTP_RATE_LIMIT_IP_MAX) {
+          return json(
+            { error: "Too many sign-in attempts from this network. Please wait a few minutes." },
+            429,
+          );
+        }
+        this.ipRateHits.push(now);
+        await this.ctx.storage.put("ipRateHits", this.ipRateHits);
+        return json({ ok: true });
+      });
+    }
+
+    // ── Reserve (ip, email) + per-email rate limit slot BEFORE calling Stytch/Resend ──
+    if (request.method === "POST" && url.pathname === "/auth/reserve") {
+      const body = (await request.json()) as { ipKey: string };
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        const now = Date.now();
+        this.pruneExpiredOtp(now);
+        const pairHits = this.otpSendsByIp[body.ipKey] ?? [];
+        const totalEmailHits = Object.values(this.otpSendsByIp).reduce(
+          (acc, arr) => acc + arr.length,
+          0,
+        );
+        if (
+          pairHits.length >= OTP_RATE_LIMIT_PAIR_MAX ||
+          totalEmailHits >= OTP_RATE_LIMIT_EMAIL_MAX
+        ) {
+          return json(
+            { error: "Too many verification codes requested. Please wait a few minutes." },
+            429,
+          );
+        }
+        this.otpSendsByIp[body.ipKey] = [...pairHits, now];
+        await this.ctx.storage.put("otpSendsByIp", this.otpSendsByIp);
+        return json({ ok: true });
+      });
+    }
+
+    // ── Store Server-Side Salted OTP Challenge ───────────────────
     if (request.method === "POST" && url.pathname === "/auth/challenge") {
       const body = (await request.json()) as {
         email: string;
@@ -385,12 +445,6 @@ export class UserIndex extends DurableObject<Env> {
       return await this.ctx.blockConcurrencyWhile(async () => {
         const now = Date.now();
         this.pruneExpiredOtp(now);
-        if (this.otpSendTimestamps.length >= OTP_RATE_LIMIT_MAX) {
-          return json(
-            { error: "Too many verification codes requested. Please wait a few minutes." },
-            429,
-          );
-        }
 
         const id = randomHex(16);
         const salt = randomHex(16);
@@ -409,11 +463,7 @@ export class UserIndex extends DurableObject<Env> {
           expiresAt: now + OTP_TTL_SECONDS * 1000,
           attempts: 0,
         };
-        this.otpSendTimestamps.push(now);
-        await this.ctx.storage.put({
-          otpChallenges: this.otpChallenges,
-          otpSendTimestamps: this.otpSendTimestamps,
-        });
+        await this.ctx.storage.put("otpChallenges", this.otpChallenges);
         return json({ challengeId: id }, 201);
       });
     }
@@ -473,7 +523,7 @@ export class UserIndex extends DurableObject<Env> {
           );
         }
 
-        // Single-use: consume and delete the challenge immediately on success
+        // Single-use: delete challenge immediately on success
         delete this.otpChallenges[body.challengeId];
         await this.ctx.storage.put("otpChallenges", this.otpChallenges);
         return json({ ok: true, email: ch.email });
@@ -516,10 +566,8 @@ interface NoteMeta {
   id: string;
   title: string;
   members: Record<string, Role>;
+  /** Strictly monotonic: EVERY WebSocket connection gets a fresh replicaId (`>= 2`). */
   nextReplicaId: number;
-  /** Maps every issued replicaId -> email that owns it (enforces PairwiseCompatible). */
-  replicaOwners: Record<number, string>;
-  minReplicaByEmail?: Record<string, number>;
   updatedAt: number;
   deleted: boolean;
 }
@@ -542,17 +590,12 @@ export class NoteRoom extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       const savedMeta = await ctx.storage.get<NoteMeta>("meta");
       const savedDoc = await ctx.storage.get<string>("doc");
-      if (savedMeta) {
-        this.meta = {
-          ...savedMeta,
-          replicaOwners: savedMeta.replicaOwners ?? {},
-        };
-      }
+      if (savedMeta) this.meta = savedMeta;
       if (savedDoc) {
         try {
           this.doc = FugueDoc.load(savedDoc, 1);
         } catch (err) {
-          // NEVER silently replace a corrupt/oversized doc with an empty one!
+          // NEVER silently replace a failed doc load with an empty doc
           this.loadError = err instanceof Error ? err.message : String(err);
           console.error("NoteRoom failed to load saved FugueDoc:", this.loadError);
         }
@@ -593,17 +636,6 @@ export class NoteRoom extends DurableObject<Env> {
     } catch {
       return null;
     }
-  }
-
-  private activeReplicaIds(): Set<number> {
-    const active = new Set<number>();
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = this.getAttachment(ws);
-      if (att && typeof att.replicaId === "number") {
-        active.add(att.replicaId);
-      }
-    }
-    return active;
   }
 
   private currentPeers(): PresencePeer[] {
@@ -707,6 +739,31 @@ export class NoteRoom extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Verify every op in `batch` has all causal parents/targets present either in
+   * `this.doc` already or created earlier in `batch` — rejecting missing-parent
+   * ops instead of buffering orphans!
+   */
+  private hasAllCausalParents(batch: FugueOp[]): boolean {
+    const known = new Set<string>(["0:0"]);
+    for (const node of this.doc.getTree()) {
+      known.add(`${node.id.replica}:${node.id.counter}`);
+    }
+    for (const op of batch) {
+      if (op.tag === "insert") {
+        if (!known.has(`${op.parent.replica}:${op.parent.counter}`)) {
+          return false;
+        }
+        known.add(`${op.id.replica}:${op.id.counter}`);
+      } else {
+        if (!known.has(`${op.target.replica}:${op.target.counter}`)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     if (typeof raw !== "string") return;
     const att = this.getAttachment(ws);
@@ -787,7 +844,6 @@ export class NoteRoom extends DurableObject<Env> {
 
       if (msg.ops.length === 0) return;
 
-      // Explicit rejection rather than silent drop on oversized batch
       if (msg.ops.length > MAX_OPS_PER_MSG) {
         this.sendWs(ws, {
           type: "rejected",
@@ -826,11 +882,33 @@ export class NoteRoom extends DurableObject<Env> {
         validOps.push(op);
       }
 
-      // Guard against recursive traversal stack overflow before mutating canonical doc
-      if (this.doc.nodeCount + insertOpsCount > MAX_DOC_NODES) {
+      // Reject missing causal parents instead of buffering orphans!
+      if (!this.hasAllCausalParents(validOps)) {
         this.sendWs(ws, {
           type: "rejected",
-          reason: `Note reached the current size limit (${MAX_DOC_NODES} CRDT nodes).`,
+          reason: "Missing causal parent — re-syncing from server.",
+          myRole,
+          fullOps: this.doc.getOpLog(),
+        });
+        return;
+      }
+
+      // Allow deletes even if the note is already at MAX_DOC_NODES; only cap new inserts
+      if (insertOpsCount > 0 && this.doc.nodeCount + insertOpsCount > MAX_DOC_NODES) {
+        this.sendWs(ws, {
+          type: "rejected",
+          reason: `Note reached the current ${MAX_DOC_NODES}-node limit (deletes are still allowed).`,
+          myRole,
+          fullOps: this.doc.getOpLog(),
+        });
+        return;
+      }
+
+      // Sanity check against canApplyOp for single-op batches; full batch already verified above
+      if (validOps.length === 1 && !canApplyOp(this.doc.getTree(), validOps[0])) {
+        this.sendWs(ws, {
+          type: "rejected",
+          reason: "Operation not causally ready — re-syncing from server.",
           myRole,
           fullOps: this.doc.getOpLog(),
         });
@@ -847,6 +925,12 @@ export class NoteRoom extends DurableObject<Env> {
         if (now - this.lastIndexSyncAt >= 5_000) {
           shouldSyncIndex = true;
         }
+      });
+
+      // Acknowledge persisted ops back to the sender so RoomClient promotes them to committedOps
+      this.sendWs(ws, {
+        type: "ack",
+        keys: validOps.map(fugueOpKey),
       });
 
       const broadcast: ServerRoomMessage = {
@@ -896,7 +980,7 @@ export class NoteRoom extends DurableObject<Env> {
       return json({ error: "Failed to load note state from durable storage." }, 500);
     }
 
-    // ── WebSocket Upgrade ────────────────────────────────────────
+    // ── WebSocket Upgrade (ALWAYS allocates a strictly fresh monotonic replicaId) ──
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       if (!viewerEmail || !this.meta || this.meta.deleted || !this.meta.members[viewerEmail]) {
         return json({ error: "Access denied." }, 403);
@@ -906,31 +990,11 @@ export class NoteRoom extends DurableObject<Env> {
       }
 
       let replicaId = 0;
-      const requested = Number(url.searchParams.get("replicaId") || "0");
       await this.ctx.blockConcurrencyWhile(async () => {
         if (!this.meta) return;
-        const minAllowed = this.meta.minReplicaByEmail?.[viewerEmail] ?? 2;
-        const ownerOfRequested = this.meta.replicaOwners[requested];
-        const activeReplicas = this.activeReplicaIds();
-
-        // Reuse requested replicaId ONLY if:
-        //   1. It is a valid issued ID >= minAllowed (not burned by revocation),
-        //   2. It belongs to this exact authenticated user (`replicaOwners`), AND
-        //   3. No currently connected tab/socket is already holding it (prevents duplicate-tab collision!).
-        if (
-          Number.isInteger(requested) &&
-          requested >= minAllowed &&
-          requested < this.meta.nextReplicaId &&
-          ownerOfRequested === viewerEmail &&
-          !activeReplicas.has(requested)
-        ) {
-          replicaId = requested;
-        } else {
-          replicaId = this.meta.nextReplicaId;
-          this.meta.nextReplicaId += 1;
-          this.meta.replicaOwners[replicaId] = viewerEmail;
-          await this.ctx.storage.put("meta", this.meta);
-        }
+        replicaId = this.meta.nextReplicaId;
+        this.meta.nextReplicaId += 1;
+        await this.ctx.storage.put("meta", this.meta);
       });
 
       const pair = new WebSocketPair();
@@ -965,7 +1029,6 @@ export class NoteRoom extends DurableObject<Env> {
           title: title || "Untitled",
           members: { [viewerEmail]: "owner" },
           nextReplicaId: 2,
-          replicaOwners: {},
           updatedAt: Date.now(),
           deleted: false,
         };
@@ -1055,15 +1118,9 @@ export class NoteRoom extends DurableObject<Env> {
       await this.ctx.blockConcurrencyWhile(async () => {
         if (!this.meta) return;
         delete this.meta.members[targetEmail];
-        // Burn all prior replica IDs for this user so re-inviting never causes CRDT ID collision
-        this.meta.minReplicaByEmail = {
-          ...(this.meta.minReplicaByEmail ?? {}),
-          [targetEmail]: this.meta.nextReplicaId,
-        };
         this.meta.updatedAt = Date.now();
         await this.ctx.storage.put("meta", this.meta);
       });
-      // Immediately disconnect revoked user's sockets in this room
       for (const ws of this.ctx.getWebSockets()) {
         const att = this.getAttachment(ws);
         if (att && att.email === targetEmail) {
@@ -1128,7 +1185,7 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    // ── Auth Routes (Server-side salted single-use OTP in UserIndex DO) ──
+    // ── Auth Routes (Server-side salted single-use OTP + per-IP & per-email rate limits) ──
     if (request.method === "GET" && url.pathname === "/api/auth/me") {
       const email = await verifiedSessionEmail(request, env);
       return json({ email, authMode: emailAuthMode(request, env) });
@@ -1150,8 +1207,28 @@ export default {
       const email = normalizeEmail(body.email);
       if (!email) return json({ error: "Please enter a valid email address." }, 400);
 
-      const userStub = env.USER_INDEX.get(env.USER_INDEX.idFromName(email));
+      // 1. Check per-IP rate limit BEFORE sending any email (Stytch or Resend)
+      const ipKey = await digestHex(clientIp(request));
+      const ipStub = env.USER_INDEX.get(env.USER_INDEX.idFromName(`ip:${ipKey}`));
+      const ipRateRes = await ipStub.fetch("https://index/auth/rate-ip", { method: "POST" });
+      if (!ipRateRes.ok) {
+        const errData = (await ipRateRes.json().catch(() => ({}))) as { error?: string };
+        return json({ error: errData.error || "Too many requests." }, ipRateRes.status);
+      }
 
+      // 2. Check (ip, email) + per-email rate limits BEFORE calling Stytch/Resend
+      const userStub = env.USER_INDEX.get(env.USER_INDEX.idFromName(email));
+      const reserveRes = await userStub.fetch("https://index/auth/reserve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ipKey }),
+      });
+      if (!reserveRes.ok) {
+        const errData = (await reserveRes.json().catch(() => ({}))) as { error?: string };
+        return json({ error: errData.error || "Too many requests." }, reserveRes.status);
+      }
+
+      // 3. Send email (Stytch/Resend) only AFTER passing all rate limits
       let code: string | undefined;
       let methodId: string | undefined;
       if (provider === "stytch") {
@@ -1162,9 +1239,16 @@ export default {
         }
       } else {
         code = randomSixDigitCode();
+        if (provider === "resend") {
+          try {
+            await sendResendOtp(env, email, code);
+          } catch (err) {
+            return json({ error: err instanceof Error ? err.message : "Failed to send code." }, 502);
+          }
+        }
       }
 
-      // Store salted OTP challenge strictly server-side (also enforces per-email rate limit)
+      // 4. Persist salted challenge server-side
       const chRes = await userStub.fetch("https://index/auth/challenge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1175,14 +1259,6 @@ export default {
         return json({ error: errData.error || "Could not create challenge." }, chRes.status);
       }
       const { challengeId } = (await chRes.json()) as { challengeId: string };
-
-      if (provider === "resend" && code) {
-        try {
-          await sendResendOtp(env, email, code);
-        } catch (err) {
-          return json({ error: err instanceof Error ? err.message : "Failed to send code." }, 502);
-        }
-      }
 
       // Cookie carries ONLY an opaque server-side challengeId — NEVER a code or hash!
       const token = await signToken({ k: "otp", email, challengeId }, secret, OTP_TTL_SECONDS);
@@ -1302,9 +1378,7 @@ export default {
       if (subpath === "/ws") {
         const wsHeaders = new Headers(request.headers);
         wsHeaders.set("X-Viewer-Email", viewerEmail);
-        const wsUrl = new URL("https://room/ws");
-        wsUrl.search = url.search;
-        return stub.fetch(new Request(wsUrl.toString(), { headers: wsHeaders }));
+        return stub.fetch(new Request("https://room/ws", { headers: wsHeaders }));
       }
 
       if (request.method === "GET" && subpath === "") {

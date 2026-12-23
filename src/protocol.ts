@@ -42,6 +42,10 @@ export type ServerRoomMessage =
       fromEmail: string;
       fromReplicaId: number;
     }
+  | {
+      type: "ack";
+      keys: string[];
+    }
   | { type: "meta"; note: NoteSummary }
   | { type: "presence"; peers: PresencePeer[] }
   | {
@@ -51,6 +55,12 @@ export type ServerRoomMessage =
       fullOps: FugueOp[];
     }
   | { type: "deleted"; noteId: string };
+
+export function fugueOpKey(op: FugueOp): string {
+  return op.tag === "insert"
+    ? `I:${op.id.replica}:${op.id.counter}`
+    : `D:${op.target.replica}:${op.target.counter}`;
+}
 
 export type IndexServerMessage = {
   type: "notes";

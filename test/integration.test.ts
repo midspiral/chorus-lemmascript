@@ -98,7 +98,7 @@ class WsInbox<T> {
   }
 }
 
-test("real Worker + SQLite Durable Objects: server-side OTP security, unique replica IDs (edit-before-welcome & duplicate tab), op ownership, DVV sync, undo, anchors, revocation, and restart persistence", async () => {
+test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 401/403/last-owner, all 4 RoomClient regressions, node-cap deletes, caret remap, undo, and restart persistence", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chorus-cf-"));
   const make = () =>
     new Miniflare({
@@ -143,9 +143,10 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     return new WsInbox<T>(res.webSocket!);
   }
 
-  async function signIn(jar: CookieJar, email: string) {
+  async function signIn(jar: CookieJar, email: string, ip = "198.51.100.1") {
     const startRes = await api(jar, "/api/auth/start", {
       method: "POST",
+      headers: { "CF-Connecting-IP": ip },
       body: JSON.stringify({ email }),
     });
     assert.equal(startRes.status, 200);
@@ -154,10 +155,21 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
 
     const verifyRes = await api(jar, "/api/auth/verify", {
       method: "POST",
+      headers: { "CF-Connecting-IP": ip },
       body: JSON.stringify({ code: devCode }),
     });
     assert.equal(verifyRes.status, 200);
     return devCode;
+  }
+
+  async function sendAndAck(ws: WsInbox<ServerRoomMessage>, rc: RoomClient, ops: FugueOp[]) {
+    ws.send({ type: "ops", ops });
+    const ack = (await ws.nextWhere((m) => m.type === "ack")) as Extract<
+      ServerRoomMessage,
+      { type: "ack" }
+    >;
+    rc.onAck(ack.keys);
+    return ack;
   }
 
   try {
@@ -165,10 +177,15 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     const bobJar = new CookieJar();
     const attackerJar = new CookieJar();
 
-    // 1. Server-side OTP security:
+    // 1. Unauthenticated request returns 401
+    const unauthNotes = await api(new CookieJar(), "/api/notes");
+    assert.equal(unauthNotes.status, 401);
+
+    // 2. Server-side OTP security:
     //    (a) Cookie payload contains ONLY opaque challengeId (no codeHash, no salt, no code!)
     const startAlice = await api(aliceJar, "/api/auth/start", {
       method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.10" },
       body: JSON.stringify({ email: "alice@example.com" }),
     });
     assert.equal(startAlice.status, 200);
@@ -210,6 +227,7 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     const bruteJar = new CookieJar();
     const bruteStart = await api(bruteJar, "/api/auth/start", {
       method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.11" },
       body: JSON.stringify({ email: "brute@example.com" }),
     });
     const { devCode: bruteCode } = (await bruteStart.json()) as { devCode: string };
@@ -227,7 +245,6 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
       body: JSON.stringify({ code: wrongCode }),
     });
     assert.equal(fifth.status, 429);
-    // Re-presenting saved cookie with the CORRECT code must now fail!
     bruteJar.set("chorus_otp", bruteOtpCookie);
     const afterCap = await api(bruteJar, "/api/auth/verify", {
       method: "POST",
@@ -235,35 +252,82 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     });
     assert.equal(afterCap.status, 401);
 
-    //    (e) Per-email send rate limit (max 5 codes / 10 min)
-    const rateJar = new CookieJar();
+    //    (e) Per-(IP, email) rate limit isolates victim from an attacker IP!
+    const attackerRateJar = new CookieJar();
     for (let i = 0; i < 5; i++) {
-      const r = await api(rateJar, "/api/auth/start", {
+      const r = await api(attackerRateJar, "/api/auth/start", {
         method: "POST",
-        body: JSON.stringify({ email: "rate@example.com" }),
+        headers: { "CF-Connecting-IP": "203.0.113.50" },
+        body: JSON.stringify({ email: "victim@example.com" }),
       });
       assert.equal(r.status, 200);
     }
-    const sixthSend = await api(rateJar, "/api/auth/start", {
+    const sixthFromAttacker = await api(attackerRateJar, "/api/auth/start", {
       method: "POST",
-      body: JSON.stringify({ email: "rate@example.com" }),
+      headers: { "CF-Connecting-IP": "203.0.113.50" },
+      body: JSON.stringify({ email: "victim@example.com" }),
     });
-    assert.equal(sixthSend.status, 429);
+    assert.equal(sixthFromAttacker.status, 429);
 
-    await signIn(bobJar, "bob@example.com");
+    // Victim signing in from their own IP MUST STILL SUCCEED (no cross-IP lockout DoS!)
+    const victimJar = new CookieJar();
+    const victimOwnIp = await api(victimJar, "/api/auth/start", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ email: "victim@example.com" }),
+    });
+    assert.equal(victimOwnIp.status, 200);
 
-    // 2. Bob connects to UserIndex WebSocket (zero-polling sidebar!)
+    //    (f) Per-IP global rate limit (20 requests / 10 min across emails -> 21st returns 429)
+    const spamJar = new CookieJar();
+    for (let i = 0; i < 20; i++) {
+      const r = await api(spamJar, "/api/auth/start", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "203.0.113.99" },
+        body: JSON.stringify({ email: `target${i}@example.com` }),
+      });
+      assert.equal(r.status, 200);
+    }
+    const twentyFirstFromSpamIp = await api(spamJar, "/api/auth/start", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "203.0.113.99" },
+      body: JSON.stringify({ email: "target20@example.com" }),
+    });
+    assert.equal(twentyFirstFromSpamIp.status, 429);
+
+    await signIn(bobJar, "bob@example.com", "198.51.100.20");
+
+    // 3. Restored RBAC checks: uninvited Bob gets 403 on HTTP & WS, last-owner cannot demote/remove self
     const bobIndexWs = await openWs<IndexServerMessage>(bobJar, "/api/index/ws");
     const initialBobList = await bobIndexWs.nextWhere((m) => m.type === "notes");
     assert.equal(initialBobList.notes.length, 0);
 
-    // Alice creates a note and shares it with Bob as editor
     const createRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Design Doc" }),
     });
     assert.equal(createRes.status, 201);
     const note = (await createRes.json()) as NoteSummary;
+
+    const bobForbiddenGet = await api(bobJar, `/api/notes/${note.id}`);
+    assert.equal(bobForbiddenGet.status, 403);
+    const bobForbiddenWs = await mf.dispatchFetch(
+      `http://127.0.0.1:8787/api/notes/${note.id}/ws`,
+      { headers: { Upgrade: "websocket", Cookie: bobJar.header() } },
+    );
+    assert.equal(bobForbiddenWs.status, 403);
+
+    const demoteLastOwner = await api(aliceJar, `/api/notes/${note.id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ email: "alice@example.com", role: "editor" }),
+    });
+    assert.equal(demoteLastOwner.status, 400);
+    const removeLastOwner = await api(
+      aliceJar,
+      `/api/notes/${note.id}/members/${encodeURIComponent("alice@example.com")}`,
+      { method: "DELETE" },
+    );
+    assert.equal(removeLastOwner.status, 400);
 
     // Alice invites Bob -> Bob's UserIndex WebSocket immediately pushes the shared note!
     const inviteRes = await api(aliceJar, `/api/notes/${note.id}/members`, {
@@ -277,9 +341,8 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     assert.equal(pushedToBob.notes[0].myRole, "editor");
     bobIndexWs.close();
 
-    // 3. Reviewer regression: "Edit before welcome" (Alice has "hello" as replica 2;
-    //    brand-new Bob types "BOB" BEFORE receiving `welcome` -> must converge to "BOBhello", NEVER "BOBlo"!)
-    const aliceClient = new RoomClient(null);
+    // 4. Edit before welcome + pre-welcome caret anchor preservation!
+    const aliceClient = new RoomClient();
     const aliceWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${note.id}/ws`);
     aliceWs.send({ type: "sync", syncState: aliceClient.getSyncStateForHandshake() });
     const aliceWelcome = (await aliceWs.nextWhere((m) => m.type === "welcome")) as Extract<
@@ -290,16 +353,13 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
     assert.equal(aliceClient.getAssignedReplicaId(), 2);
 
     const { opsToSend: helloOps } = aliceClient.insert(0, "hello");
-    aliceWs.send({ type: "ops", ops: helloOps });
-    // Barrier so NoteRoom persists "hello"
-    aliceWs.send({ type: "sync", syncState: aliceClient.getSyncStateForHandshake() });
-    await aliceWs.nextWhere((m) => m.type === "welcome");
+    await sendAndAck(aliceWs, aliceClient, helloOps);
 
-    // Brand-new Bob edits BEFORE connecting / receiving welcome!
-    const bobClient = new RoomClient(null);
+    // Brand-new Bob edits BEFORE connecting / receiving welcome, with caret inside "BOB" (after "B")
+    const bobClient = new RoomClient();
     const preWelcome = bobClient.insert(0, "BOB");
     assert.equal(preWelcome.opsToSend.length, 0);
-    assert.equal(bobClient.getText(), "BOB");
+    const preAnchor = bobClient.createAnchor(1, "right"); // right after first 'B'
 
     const bobWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
     bobWs.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
@@ -308,56 +368,151 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
       { type: "welcome" }
     >;
     assert.equal(bobWelcome.replicaId, 3);
-    const { opsToSend: bobReIdedOps } = bobClient.onWelcome(bobWelcome);
+    const { opsToSend: bobReIdedOps, remapAnchor } = bobClient.onWelcome(bobWelcome);
     assert.equal(bobReIdedOps.length, 3);
     assert.ok(
       bobReIdedOps.every((op) => op.tag === "insert" && op.id.replica === 3),
       "Re-IDed pre-welcome ops must carry server-assigned replicaId 3!",
     );
-    bobWs.send({ type: "ops", ops: bobReIdedOps });
+    // Remapped anchor stays pinned right after 'B' (offset 6 in "helloBOB"), NEVER jumped to end (8)!
+    assert.equal(bobClient.getText(), "helloBOB");
+    assert.equal(bobClient.resolveAnchor(remapAnchor(preAnchor)), 6);
 
+    await sendAndAck(bobWs, bobClient, bobReIdedOps);
     const aliceGotBob = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
     aliceClient.onRemoteOps(aliceGotBob.ops);
 
-    assert.equal(aliceClient.getText(), "BOBhello");
-    assert.equal(bobClient.getText(), "BOBhello");
+    assert.equal(aliceClient.getText(), "helloBOB");
+    assert.equal(bobClient.getText(), "helloBOB");
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
 
-    // 4. Reviewer regression: Duplicated tab copying sessionStorage + Op replica-ID spoofing
+    // 5. Blocking Bug #1 regression: Cloned tab when first tab closes BEFORE clone connects!
+    //    `bobTab2` loads `bobClient.save()` (replicaId MUST be null), `bobClient` closes first,
+    //    BOTH tabs edit offline -> BOTH get distinct fresh replicaIds and converge bit-for-bit!
     const bobTab2 = RoomClient.load(bobClient.save());
-    assert.equal(bobTab2.getAssignedReplicaId(), 3);
-    bobTab2.insert(8, "!");
-    // Tab 2 requests replicaId=3 while bobWs (tab 1) STILL holds 3 -> server MUST issue fresh replicaId=4!
-    const bobTab2Ws = await openWs<ServerRoomMessage>(
-      bobJar,
-      `/api/notes/${note.id}/ws?replicaId=3`,
-    );
+    assert.equal(bobTab2.getAssignedReplicaId(), null, "Cloned tab must NEVER restore replicaId!");
+
+    bobWs.close();
+    bobClient.onDisconnect();
+    bobClient.insert(8, "X");
+    bobTab2.insert(8, "P");
+
+    const bobTab2Ws = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
     bobTab2Ws.send({ type: "sync", syncState: bobTab2.getSyncStateForHandshake() });
     const tab2Welcome = (await bobTab2Ws.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
-    assert.equal(tab2Welcome.replicaId, 4, "Duplicate tab must receive fresh replicaId 4!");
+    assert.equal(tab2Welcome.replicaId, 4, "Clone must get fresh replicaId 4 even after tab1 closed!");
     const { opsToSend: tab2Ops } = bobTab2.onWelcome(tab2Welcome);
-    bobTab2Ws.send({ type: "ops", ops: tab2Ops });
+    await sendAndAck(bobTab2Ws, bobTab2, tab2Ops);
+    const aliceGotP = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    aliceClient.onRemoteOps(aliceGotP.ops);
 
-    const aliceGotTab2 = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+    const bobWs2 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    bobWs2.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    const bobReWelcome = (await bobWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    assert.equal(bobReWelcome.replicaId, 5, "Reconnecting tab1 must get fresh replicaId 5!");
+    const { opsToSend: bobXOps } = bobClient.onWelcome(bobReWelcome);
+    await sendAndAck(bobWs2, bobClient, bobXOps);
+    const aliceGotX = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
-    const bob1GotTab2 = (await bobWs.nextWhere((m) => m.type === "ops")) as Extract<
+    const tab2GotX = (await bobTab2Ws.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
-    aliceClient.onRemoteOps(aliceGotTab2.ops);
-    bobClient.onRemoteOps(bob1GotTab2.ops);
-    assert.equal(aliceClient.getText(), "BOBhello!");
+    aliceClient.onRemoteOps(aliceGotX.ops);
+    bobTab2.onRemoteOps(tab2GotX.ops);
+
+    assert.equal(aliceClient.getText(), "helloBOBPX");
+    assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobTab2.getDoc()), true);
+    bobTab2Ws.close();
 
-    // Replica spoofing check: Bob tab 2 (replica 4) tries to inject an op stamped with Alice's replica 2
+    // 6. Blocking Bug #2 regression: Silent connection drop loses NO in-flight edits!
+    //    `bobClient` is connected, underlying WS dies silently, Bob types " world" while
+    //    still thinking `connected === true`, then disconnects and reconnects -> preserved!
+    bobWs2.close();
+    const { opsToSend: lostInFlight } = bobClient.insert(10, " world");
+    assert.equal(lostInFlight.length, 6, "In-flight edit while connected produces opsToSend");
+    bobClient.onDisconnect();
+
+    const bobWs3 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    bobWs3.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    const bobDropWelcome = (await bobWs3.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    const { opsToSend: recoveredOps } = bobClient.onWelcome(bobDropWelcome);
+    assert.equal(recoveredOps.length, 6, "All 6 in-flight chars must survive silent drop!");
+    await sendAndAck(bobWs3, bobClient, recoveredOps);
+    const aliceGotWorld = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    aliceClient.onRemoteOps(aliceGotWorld.ops);
+    assert.equal(aliceClient.getText(), "helloBOBPX world");
+    assert.equal(bobClient.getText(), "helloBOBPX world");
+
+    // 7. Blocking Bug #3 regression: Offline delete NEVER deletes Alice's concurrent text!
+    //    Bob goes offline and deletes "hello" (index 0..5); Alice prepends "ALICE " ->
+    //    must converge to "ALICE BOBPX world" (Alice's text completely intact!).
+    bobWs3.close();
+    bobClient.onDisconnect();
+    bobClient.delete(0, 5); // deletes "hello"
+
+    const { opsToSend: alicePrefixOps } = aliceClient.insert(0, "ALICE ");
+    await sendAndAck(aliceWs, aliceClient, alicePrefixOps);
+
+    const bobWs4 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    bobWs4.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    const bobDelWelcome = (await bobWs4.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    const { opsToSend: bobDelOps } = bobClient.onWelcome(bobDelWelcome);
+    assert.equal(bobDelOps.length, 5);
+    assert.ok(bobDelOps.every((op) => op.tag === "delete"));
+    await sendAndAck(bobWs4, bobClient, bobDelOps);
+
+    const aliceGotDel = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    aliceClient.onRemoteOps(aliceGotDel.ops);
+
+    assert.equal(aliceClient.getText(), "ALICE BOBPX world");
+    assert.equal(bobClient.getText(), "ALICE BOBPX world");
+    assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
+
+    // 8. Blocking Bug #4 regression: Missing causal parent rejected (never buffered as orphan)
+    //    + replica spoofing + oversized batch + rollback clears replicaId so reconnect gets fresh ID!
+    const bobRepBeforeRej = bobClient.getAssignedReplicaId()!;
+    const orphanOp: FugueOp = {
+      tag: "insert",
+      id: { replica: bobRepBeforeRej, counter: 500 },
+      parent: { replica: 999, counter: 999 },
+      side: "right",
+      value: "?",
+    };
+    bobWs4.send({ type: "ops", ops: [orphanOp] });
+    const orphanRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    assert.ok(orphanRej.reason.includes("Missing causal parent"));
+
     const spoofOp: FugueOp = {
       tag: "insert",
       id: { replica: 2, counter: 999 },
@@ -365,81 +520,118 @@ test("real Worker + SQLite Durable Objects: server-side OTP security, unique rep
       side: "right",
       value: "Z",
     };
-    bobTab2Ws.send({ type: "ops", ops: [spoofOp] });
-    const spoofRej = (await bobTab2Ws.nextWhere((m) => m.type === "rejected")) as Extract<
+    bobWs4.send({ type: "ops", ops: [spoofOp] });
+    const spoofRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
       { type: "rejected" }
     >;
     assert.ok(spoofRej.reason.includes("Replica ID mismatch"));
 
-    // Oversized batch check (> 4,000 ops must be rejected, not silently dropped!)
     const hugeOps: FugueOp[] = Array.from({ length: 4001 }, (_, i) => ({
       tag: "insert" as const,
-      id: { replica: 4, counter: 100 + i },
+      id: { replica: bobRepBeforeRej, counter: 100 + i },
       parent: { replica: 0, counter: 0 },
       side: "right" as const,
       value: "a",
     }));
-    bobTab2Ws.send({ type: "ops", ops: hugeOps });
-    const hugeRej = (await bobTab2Ws.nextWhere((m) => m.type === "rejected")) as Extract<
+    bobWs4.send({ type: "ops", ops: hugeOps });
+    const hugeRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
       { type: "rejected" }
     >;
     assert.ok(hugeRej.reason.includes("too large"));
-    bobTab2Ws.close();
 
-    // 5. Offline DVV merge + Anchored caret stability + Collaborative Undo
-    const aliceAnchor = aliceClient.createAnchor(3, "right"); // right after "BOB"
-    aliceWs.close();
-    aliceClient.onDisconnect();
-    aliceClient.insert(3, " ");
-    const { opsToSend: bobSuffix } = bobClient.insert(9, "?");
-    bobWs.send({ type: "ops", ops: bobSuffix });
+    // Client handles rollback -> clears replicaId & disconnects -> reconnect gets strictly fresh ID!
+    bobClient.onRejected(orphanRej);
+    assert.equal(bobClient.getAssignedReplicaId(), null);
+    assert.equal(bobClient.isConnected(), false);
+    bobWs4.close();
 
-    const aliceWs2 = await openWs<ServerRoomMessage>(
-      aliceJar,
-      `/api/notes/${note.id}/ws?replicaId=${aliceClient.getAssignedReplicaId()}`,
-    );
-    aliceWs2.send({ type: "sync", syncState: aliceClient.getSyncStateForHandshake() });
-    const aliceReWelcome = (await aliceWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+    const bobWs5 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    bobWs5.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    const bobAfterRejWelcome = (await bobWs5.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
-    assert.equal(aliceReWelcome.replicaId, 2);
-    assert.equal(aliceReWelcome.delta.length, 1);
-    const { opsToSend: aliceDelta } = aliceClient.onWelcome(aliceReWelcome);
-    assert.equal(aliceDelta.length, 1);
-    aliceWs2.send({ type: "ops", ops: aliceDelta });
-    const bobGotSpace = (await bobWs.nextWhere((m) => m.type === "ops")) as Extract<
+    assert.ok(bobAfterRejWelcome.replicaId > bobRepBeforeRej);
+    bobClient.onWelcome(bobAfterRejWelcome);
+
+    // 9. Collaborative Undo + Anchored Caret + Durable Object restart persistence
+    const aliceAnchor = aliceClient.createAnchor(5, "right"); // after "ALICE"
+    const { opsToSend: bangOps } = aliceClient.insert(5, "!");
+    await sendAndAck(aliceWs, aliceClient, bangOps);
+    const bobGotBang = (await bobWs5.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
-    bobClient.onRemoteOps(bobGotSpace.ops);
-    assert.equal(aliceClient.getText(), "BOB hello!?");
-    assert.equal(bobClient.getText(), "BOB hello!?");
-    assert.equal(aliceClient.resolveAnchor(aliceAnchor), 3);
+    bobClient.onRemoteOps(bobGotBang.ops);
+    assert.equal(aliceClient.getText(), "ALICE! BOBPX world");
+    assert.equal(aliceClient.resolveAnchor(aliceAnchor), 5);
 
-    // Collaborative undo: Alice undoes " " -> Bob keeps "?"!
     const { opsToSend: undoOps } = aliceClient.undo();
-    aliceWs2.send({ type: "ops", ops: undoOps });
-    const bobGotUndo = (await bobWs.nextWhere((m) => m.type === "ops")) as Extract<
+    await sendAndAck(aliceWs, aliceClient, undoOps);
+    const bobGotUndo = (await bobWs5.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
     bobClient.onRemoteOps(bobGotUndo.ops);
-    assert.equal(aliceClient.getText(), "BOBhello!?");
-    assert.equal(bobClient.getText(), "BOBhello!?");
+    assert.equal(aliceClient.getText(), "ALICE BOBPX world");
+    assert.equal(bobClient.getText(), "ALICE BOBPX world");
 
-    // 6. Durable Object restart persistence!
-    aliceWs2.close();
-    bobWs.close();
+    // 10. Node-cap check: deletes STILL allowed when a note reaches 1,800 nodes!
+    const capRes = await api(aliceJar, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Cap Note" }),
+    });
+    const capNote = (await capRes.json()) as NoteSummary;
+    const capClient = new RoomClient();
+    const capWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${capNote.id}/ws`);
+    capWs.send({ type: "sync", syncState: capClient.getSyncStateForHandshake() });
+    const capWelcome = (await capWs.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    capClient.onWelcome(capWelcome);
+
+    // Root sentinel is 1 node -> insert 1,799 chars to reach exactly 1,800 nodes!
+    const { opsToSend: fillOps } = capClient.insert(0, "x".repeat(1799));
+    await sendAndAck(capWs, capClient, fillOps);
+    assert.equal(capClient.getDoc().nodeCount, 1800);
+
+    // One more insert MUST be rejected (exceeds 1,800 nodes)
+    const { opsToSend: overOps } = capClient.insert(0, "y");
+    capWs.send({ type: "ops", ops: overOps });
+    const capRej = (await capWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    assert.ok(capRej.reason.includes("1800-node limit"));
+    capClient.onRejected(capRej);
+    capWs.close();
+
+    // Reconnect and DELETE 10 characters at 1,800 nodes -> MUST SUCCEED!
+    const capWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${capNote.id}/ws`);
+    capWs2.send({ type: "sync", syncState: capClient.getSyncStateForHandshake() });
+    const capWelcome2 = (await capWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    capClient.onWelcome(capWelcome2);
+    const { opsToSend: delAtCapOps } = capClient.delete(0, 10);
+    await sendAndAck(capWs2, capClient, delAtCapOps);
+    assert.equal(capClient.getText().length, 1789);
+    capWs2.close();
+
+    // 11. Durable Object restart persistence!
+    aliceWs.close();
+    bobWs5.close();
     await mf.dispose();
     mf = make();
 
     const afterRestart = await api(aliceJar, `/api/notes/${note.id}`);
     assert.equal(afterRestart.status, 200);
     const persisted = (await afterRestart.json()) as { note: NoteSummary; text: string };
-    assert.equal(persisted.text, "BOBhello!?");
+    assert.equal(persisted.text, "ALICE BOBPX world");
   } finally {
     await mf.dispose();
     rmSync(dir, { recursive: true, force: true });

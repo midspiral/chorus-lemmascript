@@ -263,6 +263,7 @@ export function App() {
 
   // Active FugueDoc state
   const [docText, setDocText] = useState("");
+  const [docNodeCount, setDocNodeCount] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -291,6 +292,7 @@ export function App() {
   const syncUiFromClient = useCallback(() => {
     const rc = clientRef.current;
     setDocText(rc ? rc.getText() : "");
+    setDocNodeCount(rc ? rc.getDoc().nodeCount : 0);
     setCanUndo(rc ? rc.canUndo() : false);
     setCanRedo(rc ? rc.canRedo() : false);
   }, []);
@@ -300,7 +302,10 @@ export function App() {
    * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
    */
   const runWithAnchoredCaret = useCallback(
-    (noteId: string, mutate: (rc: RoomClient) => void) => {
+    (
+      noteId: string,
+      mutate: (rc: RoomClient) => ((a: ReturnType<RoomClient["createAnchor"]>) => ReturnType<RoomClient["createAnchor"]>) | void,
+    ) => {
       const rc = clientRef.current;
       if (!rc) return;
       const el = textareaRef.current;
@@ -308,13 +313,13 @@ export function App() {
       const startAnchor = focused ? rc.createAnchor(el.selectionStart, "right") : null;
       const endAnchor = focused ? rc.createAnchor(el.selectionEnd, "right") : null;
 
-      mutate(rc);
+      const remap = mutate(rc);
       persistLocalClient(noteId, rc);
       syncUiFromClient();
 
       if (focused && startAnchor && endAnchor) {
-        const nextStart = rc.resolveAnchor(startAnchor);
-        const nextEnd = rc.resolveAnchor(endAnchor);
+        const nextStart = rc.resolveAnchor(remap ? remap(startAnchor) : startAnchor);
+        const nextEnd = rc.resolveAnchor(remap ? remap(endAnchor) : endAnchor);
         requestAnimationFrame(() => {
           if (textareaRef.current && document.activeElement === textareaRef.current) {
             textareaRef.current.setSelectionRange(nextStart, nextEnd);
@@ -407,7 +412,7 @@ export function App() {
     } catch {
       // ignore corrupt local snapshot
     }
-    clientRef.current = new RoomClient(null);
+    clientRef.current = new RoomClient();
     syncUiFromClient();
   }, [email, selectedId, storageKey, syncUiFromClient]);
 
@@ -428,17 +433,15 @@ export function App() {
 
     const connect = () => {
       if (closed) return;
-      const rc = clientRef.current ?? new RoomClient(null);
+      const rc = clientRef.current ?? new RoomClient();
       clientRef.current = rc;
-      const assigned = rc.getAssignedReplicaId();
-      const qs = assigned !== null ? `?replicaId=${assigned}` : "";
-      const ws = new WebSocket(`${wsOrigin()}/api/notes/${encodeURIComponent(noteId)}/ws${qs}`);
+      const ws = new WebSocket(`${wsOrigin()}/api/notes/${encodeURIComponent(noteId)}/ws`);
       roomWsRef.current = ws;
 
       ws.onopen = () => {
         if (closed) return;
         setWsConnected(true);
-        const cur = clientRef.current ?? new RoomClient(null);
+        const cur = clientRef.current ?? new RoomClient();
         clientRef.current = cur;
         const msg: ClientRoomMessage = {
           type: "sync",
@@ -461,6 +464,7 @@ export function App() {
           runWithAnchoredCaret(noteId, (rc) => {
             const res = rc.onWelcome(msg);
             opsToSend = res.opsToSend;
+            return res.remapAnchor;
           });
           if (opsToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
             const out: ClientRoomMessage = { type: "ops", ops: opsToSend };
@@ -479,8 +483,19 @@ export function App() {
           return;
         }
 
+        if (msg.type === "ack") {
+          const rc = clientRef.current;
+          if (rc) {
+            rc.onAck(msg.keys);
+            persistLocalClient(noteId, rc);
+          }
+          return;
+        }
+
         if (msg.type === "ops") {
-          runWithAnchoredCaret(noteId, (rc) => rc.onRemoteOps(msg.ops));
+          runWithAnchoredCaret(noteId, (rc) => {
+            rc.onRemoteOps(msg.ops);
+          });
           return;
         }
 
@@ -515,6 +530,8 @@ export function App() {
               }
             } else {
               persistLocalClient(noteId, rc);
+              // Reconnect to obtain a fresh replicaId so counters are never reused after rollback
+              ws.close(1000, "resync");
             }
             syncUiFromClient();
           }
@@ -1040,7 +1057,10 @@ export function App() {
 
         {activeNote && (
           <footer className="paper-footer">
-            <span>{wordCount(docText)} words</span>
+            <span>
+              {wordCount(docText)} words
+              {docNodeCount >= 1200 ? ` · ${docNodeCount}/1,800 node limit` : ""}
+            </span>
             <div className="header-group">
               {canUndo && (
                 <button

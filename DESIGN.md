@@ -54,8 +54,8 @@ zero mock servers or unused build-time proofs:
 
 ## Scope
 
-- **Note size cap:** `NoteRoom` enforces a per-note node cap matching
-  `fugue-lemmascript`'s current performance profile (see
-  `fugue-lemmascript/README.md`).
+- **Note size cap (`1,800` CRDT nodes):** `NoteRoom` caps new inserts at 1,800
+  CRDT nodes (including tombstones; deletes remain allowed) matching
+  `fugue-lemmascript`'s current recursive traversal profile.
 - **Offline persistence:** Unsynced offline edits persist across page reloads
-  within the same browser tab (`sessionStorage`).
+  within the same browser tab (`sessionStorage`), without persisting `replicaId`.

@@ -32,6 +32,8 @@ run("quint", [
   "--witnesses",
   "duplicateTabMergeWitness",
   "--witnesses",
+  "silentDropRecoverWitness",
+  "--witnesses",
   "offlineMergeWitness",
   "--witnesses",
   "viewerRejectWitness",

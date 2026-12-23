@@ -1,66 +1,75 @@
 /**
  * `RoomClient` — Shared Fugue CRDT WebSocket Sync Controller.
  *
- * Used directly by BOTH `src/App.tsx` (the browser UI) AND `test/mbt.ts`
- * (real-DO Model-Based Testing), ensuring MBT exercises the exact production
- * client logic:
- *   - Never defaults an unallocated client to replica ID `2` (uses a high
- *     provisional ID until `NoteRoom` assigns an owned unique `replicaId`).
- *   - Re-IDs any pre-welcome or duplicate-tab offline edits cleanly onto the
- *     server-assigned `replicaId` when `welcome` arrives, preserving
- *     `PairwiseCompatible` (no two tabs or sessions ever author ops with the
- *     same replica ID).
- *   - Performs bidirectional Dotted Version Vector delta sync on reconnect.
- *   - Rolls back cleanly to canonical server ops on `rejected`.
+ * Used directly by BOTH `src/App.tsx` AND `test/mbt.ts`:
+ *   - NEVER persists or restores a `replicaId` across storage loads / cloned tabs.
+ *     Every WebSocket connection obtains a strictly fresh monotonic `replicaId`
+ *     from `NoteRoom`, structurally preserving Fugue's `PairwiseCompatible`.
+ *   - Tracks `committedOps` (server-acknowledged) separately from `unsyncedOps`
+ *     (every locally authored op, including in-flight ops sent while connected).
+ *   - On `welcome`, remaps any unacknowledged `unsyncedOps` directly at the CRDT
+ *     op level (remapping IDs, parents, and delete targets onto `msg.replicaId`
+ *     without index shifting, so offline deletes never hit remote insertions).
+ *   - Remaps active `CursorAnchor`s through the same ID map so carets never jump
+ *     even when typing before `welcome`.
+ *   - On `rejected`, rebuilds strictly from `fullOps` and clears `assignedReplicaId`
+ *     so the client reconnects with a fresh replica ID (never reusing counters).
  */
 
 import {
   applyTextDiff,
   FugueDoc,
   type CursorAnchor,
+  type FugueId,
   type FugueOp,
   type SyncState,
 } from "fugue-lemmascript";
-import type { Role, ServerRoomMessage } from "./protocol";
+import { fugueOpKey, type Role, type ServerRoomMessage } from "./protocol";
 
 const PROVISIONAL_REPLICA_ID = 999_999_999;
 
-export type LocalEdit =
-  | { kind: "insert"; index: number; text: string }
-  | { kind: "delete"; index: number; count: number };
-
 interface SerializedRoomClient {
-  version: 2;
-  assignedReplicaId: number | null;
-  docJson: string;
-  pendingEdits: LocalEdit[];
+  version: 3;
+  committedOps: FugueOp[];
+  unsyncedOps: FugueOp[];
+}
+
+function idKey(id: FugueId): string {
+  return `${id.replica}:${id.counter}`;
 }
 
 function opKnownByServer(op: FugueOp, serverState: SyncState): boolean {
   if (op.tag === "insert") {
     const prefix = serverState.vv[op.id.replica] ?? 0;
     if (op.id.counter <= prefix) return true;
-    return serverState.dots.includes(`${op.id.replica}:${op.id.counter}`);
+    return serverState.dots.includes(idKey(op.id));
   }
-  return serverState.deleted.includes(`${op.target.replica}:${op.target.counter}`);
+  return serverState.deleted.includes(idKey(op.target));
 }
 
 export class RoomClient {
   private doc: FugueDoc;
-  private assignedReplicaId: number | null;
-  private pendingEdits: LocalEdit[];
+  private committedDoc: FugueDoc;
+  private assignedReplicaId: number | null = null;
+  private unsyncedOps: FugueOp[] = [];
   private connected = false;
   private rejected = false;
   private lastRejectReason: string | null = null;
 
-  constructor(
-    assignedReplicaId: number | null = null,
-    doc?: FugueDoc,
-    pendingEdits: LocalEdit[] = [],
-  ) {
-    this.assignedReplicaId = assignedReplicaId;
-    this.doc = doc ?? new FugueDoc(assignedReplicaId ?? PROVISIONAL_REPLICA_ID);
-    this.pendingEdits = pendingEdits.slice();
+  constructor(committedOps: FugueOp[] = [], unsyncedOps: FugueOp[] = []) {
+    this.committedDoc = new FugueDoc(1);
+    if (committedOps.length > 0) {
+      this.committedDoc.applyRemoteOps(committedOps);
+    }
+    this.doc = new FugueDoc(PROVISIONAL_REPLICA_ID);
+    if (committedOps.length > 0) {
+      this.doc.applyRemoteOps(committedOps);
+    }
+    if (unsyncedOps.length > 0) {
+      // Ensure provisional local counter stays strictly above any restored unsynced provisional ops
+      this.doc.applyRemoteOps(unsyncedOps);
+      this.unsyncedOps = unsyncedOps.slice();
+    }
   }
 
   getDoc(): FugueDoc {
@@ -103,221 +112,214 @@ export class RoomClient {
     return this.doc.resolveAnchor(anchor);
   }
 
-  /** Sync state sent in `{ type: "sync" }` on WS open. */
+  /**
+   * Dotted Version Vector of ONLY server-committed ops (never leaking provisional
+   * or unconfirmed local ops into the server handshake).
+   */
   getSyncStateForHandshake(): SyncState {
-    if (this.assignedReplicaId === null) {
-      // Never leak provisional replica IDs into the server DVV handshake
-      return { vv: {}, dots: [], deleted: [] };
-    }
-    return this.doc.getSyncState();
+    return this.committedDoc.getSyncState();
   }
 
-  /** Apply a direct insertion (used by tests/MBT or programmatic edits). */
+  private recordLocalOps(ops: FugueOp[]): { opsToSend: FugueOp[] } {
+    if (ops.length === 0) return { opsToSend: [] };
+    // Always record into unsyncedOps (even while connected!) so a silent socket
+    // drop before delivery never loses in-flight edits.
+    this.unsyncedOps.push(...ops);
+    if (this.connected && this.assignedReplicaId !== null) {
+      this.rejected = false;
+      return { opsToSend: ops };
+    }
+    return { opsToSend: [] };
+  }
+
   insert(index: number, text: string): { opsToSend: FugueOp[] } {
     if (text.length === 0) return { opsToSend: [] };
     const clamped = Math.max(0, Math.min(index, this.doc.length));
-    const ops = this.doc.insert(clamped, text);
-    if (this.connected && this.assignedReplicaId !== null) {
-      this.rejected = false;
-      return { opsToSend: ops };
-    }
-    this.pendingEdits.push({ kind: "insert", index: clamped, text });
-    return { opsToSend: [] };
+    return this.recordLocalOps(this.doc.insert(clamped, text));
   }
 
-  /** Apply a direct deletion (used by tests/MBT or programmatic edits). */
   delete(index: number, count: number): { opsToSend: FugueOp[] } {
     if (count <= 0) return { opsToSend: [] };
-    const ops = this.doc.delete(index, count);
-    if (ops.length === 0) return { opsToSend: [] };
-    if (this.connected && this.assignedReplicaId !== null) {
-      this.rejected = false;
-      return { opsToSend: ops };
-    }
-    this.pendingEdits.push({ kind: "delete", index, count: ops.length });
-    return { opsToSend: [] };
+    return this.recordLocalOps(this.doc.delete(index, count));
   }
 
-  /** Translate a controlled `<textarea>` value update into Fugue ops. */
   applyLocalText(nextText: string): { opsToSend: FugueOp[] } {
-    const prev = this.doc.toString();
-    if (prev === nextText) return { opsToSend: [] };
-
-    let start = 0;
-    while (start < prev.length && start < nextText.length && prev[start] === nextText[start]) {
-      start++;
-    }
-    let prevEnd = prev.length;
-    let nextEnd = nextText.length;
-    while (prevEnd > start && nextEnd > start && prev[prevEnd - 1] === nextText[nextEnd - 1]) {
-      prevEnd--;
-      nextEnd--;
-    }
-
-    const delCount = prevEnd - start;
-    const insText = nextText.slice(start, nextEnd);
     const ops = applyTextDiff(this.doc, nextText);
-    if (ops.length === 0) return { opsToSend: [] };
-
-    if (this.connected && this.assignedReplicaId !== null) {
-      this.rejected = false;
-      return { opsToSend: ops };
-    }
-
-    if (delCount > 0) this.pendingEdits.push({ kind: "delete", index: start, count: delCount });
-    if (insText.length > 0) this.pendingEdits.push({ kind: "insert", index: start, text: insText });
-    return { opsToSend: [] };
+    return this.recordLocalOps(ops);
   }
 
   undo(): { opsToSend: FugueOp[] } {
-    const prev = this.doc.toString();
-    const ops = this.doc.undo();
-    if (ops.length === 0) return { opsToSend: [] };
-    if (this.connected && this.assignedReplicaId !== null) {
-      this.rejected = false;
-      return { opsToSend: ops };
-    }
-    this.recordTextDeltaAsPending(prev, this.doc.toString());
-    return { opsToSend: [] };
+    return this.recordLocalOps(this.doc.undo());
   }
 
   redo(): { opsToSend: FugueOp[] } {
-    const prev = this.doc.toString();
-    const ops = this.doc.redo();
-    if (ops.length === 0) return { opsToSend: [] };
-    if (this.connected && this.assignedReplicaId !== null) {
-      this.rejected = false;
-      return { opsToSend: ops };
-    }
-    this.recordTextDeltaAsPending(prev, this.doc.toString());
-    return { opsToSend: [] };
+    return this.recordLocalOps(this.doc.redo());
   }
 
-  private recordTextDeltaAsPending(prev: string, next: string) {
-    let start = 0;
-    while (start < prev.length && start < next.length && prev[start] === next[start]) start++;
-    let prevEnd = prev.length;
-    let nextEnd = next.length;
-    while (prevEnd > start && nextEnd > start && prev[prevEnd - 1] === next[nextEnd - 1]) {
-      prevEnd--;
-      nextEnd--;
+  /** Called when `NoteRoom` confirms our ops were persisted. */
+  onAck(keys: string[]) {
+    if (keys.length === 0) return;
+    const acked = new Set(keys);
+    const newlyCommitted: FugueOp[] = [];
+    const remaining: FugueOp[] = [];
+    for (const op of this.unsyncedOps) {
+      if (acked.has(fugueOpKey(op))) {
+        newlyCommitted.push(op);
+      } else {
+        remaining.push(op);
+      }
     }
-    if (prevEnd - start > 0) {
-      this.pendingEdits.push({ kind: "delete", index: start, count: prevEnd - start });
+    if (newlyCommitted.length > 0) {
+      this.committedDoc.applyRemoteOps(newlyCommitted);
     }
-    if (nextEnd - start > 0) {
-      this.pendingEdits.push({ kind: "insert", index: start, text: next.slice(start, nextEnd) });
-    }
+    this.unsyncedOps = remaining;
   }
 
   /**
    * Handle `welcome` from `NoteRoom`:
-   *   - If server kept our existing `assignedReplicaId`, apply DVV `delta` and
-   *     return `doc.exportDelta(serverSyncState)`.
-   *   - If server issued a brand-new `replicaId` (first connect, pre-welcome edit,
-   *     duplicate tab, or post-revocation re-invite), rebuild from committed server
-   *     ops + `delta` under `msg.replicaId` and re-ID any `pendingEdits` so every
-   *     emitted insert op strictly carries `msg.replicaId` (`PairwiseCompatible`).
+   *   1. Promote any in-flight ops authored under THIS live instance's own
+   *      previously server-assigned `replicaId` that already reached the server.
+   *      (Never trust `opKnownByServer` for restored/cloned/provisional ops!)
+   *   2. Apply `msg.delta` to `committedDoc`.
+   *   3. Remap every remaining unsynced local op (IDs, parents, and delete targets)
+   *      onto the fresh server-assigned `msg.replicaId`.
+   *   4. Return `opsToSend` + `remapAnchor` so active cursors stay pinned.
    */
   onWelcome(
     msg: Extract<ServerRoomMessage, { type: "welcome" }>,
-  ): { opsToSend: FugueOp[]; replicaReassigned: boolean } {
-    const sameReplica = this.assignedReplicaId === msg.replicaId && this.doc.replicaId === msg.replicaId;
+  ): { opsToSend: FugueOp[]; remapAnchor: (a: CursorAnchor) => CursorAnchor } {
+    const prevAssigned = this.assignedReplicaId;
+    const stillUnsynced: FugueOp[] = [];
+    const newlyConfirmed: FugueOp[] = [];
 
-    if (sameReplica) {
-      if (msg.delta.length > 0) {
-        this.doc.applyDelta(msg.delta);
+    for (const op of this.unsyncedOps) {
+      const ownedByLivePrevReplica =
+        prevAssigned !== null &&
+        ((op.tag === "insert" && op.id.replica === prevAssigned) || op.tag === "delete");
+      if (ownedByLivePrevReplica && opKnownByServer(op, msg.serverSyncState)) {
+        newlyConfirmed.push(op);
+      } else {
+        stillUnsynced.push(op);
       }
-      const opsToSend = this.doc
-        .exportDelta(msg.serverSyncState)
-        .filter((op) => op.tag === "delete" || op.id.replica === msg.replicaId);
-      this.pendingEdits = [];
-      this.connected = true;
-      this.rejected = false;
-      this.lastRejectReason = null;
-      return { opsToSend, replicaReassigned: false };
     }
 
-    // Re-ID path: build fresh FugueDoc with the server-assigned unique replicaId,
-    // retaining only ops already committed on the server + server's delta.
-    const committedOps = this.doc
-      .getOpLog()
-      .filter((op) => opKnownByServer(op, msg.serverSyncState));
-    const fresh = new FugueDoc(msg.replicaId);
-    if (committedOps.length > 0) fresh.applyRemoteOps(committedOps);
-    if (msg.delta.length > 0) fresh.applyDelta(msg.delta);
+    if (newlyConfirmed.length > 0) {
+      this.committedDoc.applyRemoteOps(newlyConfirmed);
+    }
+    if (msg.delta.length > 0) {
+      this.committedDoc.applyDelta(msg.delta);
+    }
 
-    // Replay any unsynced local edits under the newly assigned unique replicaId!
-    const reIdedOps: FugueOp[] = [];
-    for (const edit of this.pendingEdits) {
-      if (edit.kind === "insert") {
-        const pos = Math.max(0, Math.min(edit.index, fresh.length));
-        reIdedOps.push(...fresh.insert(pos, edit.text));
+    // Build fresh FugueDoc with the brand-new unique server-assigned replicaId
+    const committedLog = this.committedDoc.getOpLog();
+    const fresh = new FugueDoc(msg.replicaId);
+    if (committedLog.length > 0) {
+      fresh.applyRemoteOps(committedLog);
+    }
+
+    // Remap remaining unsynced local ops onto `msg.replicaId` at the CRDT op level
+    const idMap = new Map<string, FugueId>();
+    let nextCounter = 0;
+    const remapped: FugueOp[] = [];
+
+    for (const op of stillUnsynced) {
+      if (op.tag === "insert") {
+        const newId: FugueId = { replica: msg.replicaId, counter: ++nextCounter };
+        idMap.set(idKey(op.id), newId);
+        const newParent = idMap.get(idKey(op.parent)) ?? op.parent;
+        remapped.push({
+          tag: "insert",
+          id: newId,
+          parent: newParent,
+          side: op.side,
+          value: op.value,
+        });
       } else {
-        const pos = Math.max(0, Math.min(edit.index, fresh.length));
-        reIdedOps.push(...fresh.delete(pos, edit.count));
+        const newTarget = idMap.get(idKey(op.target)) ?? op.target;
+        remapped.push({
+          tag: "delete",
+          target: newTarget,
+        });
       }
+    }
+
+    if (remapped.length > 0) {
+      fresh.applyRemoteOps(remapped);
     }
 
     this.doc = fresh;
     this.assignedReplicaId = msg.replicaId;
-    this.pendingEdits = [];
+    this.unsyncedOps = remapped;
     this.connected = true;
     this.rejected = false;
     this.lastRejectReason = null;
-    return { opsToSend: reIdedOps, replicaReassigned: true };
+
+    const remapAnchor = (anchor: CursorAnchor): CursorAnchor => {
+      const mappedId = idMap.get(idKey(anchor.id));
+      return mappedId ? { id: mappedId, bias: anchor.bias } : anchor;
+    };
+
+    return { opsToSend: remapped, remapAnchor };
   }
 
   onRemoteOps(ops: FugueOp[]) {
-    if (ops.length > 0) {
-      this.doc.applyRemoteOps(ops);
-    }
+    if (ops.length === 0) return;
+    this.committedDoc.applyRemoteOps(ops);
+    this.doc.applyRemoteOps(ops);
   }
 
+  /**
+   * Roll back to canonical server state on rejection and clear `assignedReplicaId`
+   * so the caller reconnects to obtain a fresh replica ID (never reusing counters).
+   */
   onRejected(msg: { reason: string; myRole: Role | null; fullOps: FugueOp[] }) {
     this.rejected = true;
     this.lastRejectReason = msg.reason;
-    this.pendingEdits = [];
-    if (msg.myRole === null) {
-      this.connected = false;
-      this.assignedReplicaId = null;
-      this.doc = new FugueDoc(PROVISIONAL_REPLICA_ID);
-      return;
+    this.unsyncedOps = [];
+    this.assignedReplicaId = null;
+    this.connected = false;
+
+    this.committedDoc = new FugueDoc(1);
+    this.doc = new FugueDoc(PROVISIONAL_REPLICA_ID);
+    if (msg.myRole !== null && msg.fullOps.length > 0) {
+      this.committedDoc.applyRemoteOps(msg.fullOps);
+      this.doc.applyRemoteOps(msg.fullOps);
     }
-    const fresh = new FugueDoc(this.assignedReplicaId ?? PROVISIONAL_REPLICA_ID);
-    if (msg.fullOps.length > 0) {
-      fresh.applyRemoteOps(msg.fullOps);
-    }
-    this.doc = fresh;
   }
 
   onDisconnect() {
     this.connected = false;
   }
 
+  /**
+   * Persist ONLY committed + unsynced ops — NEVER `assignedReplicaId`, so
+   * duplicated tabs copying `sessionStorage` never reuse a replica ID.
+   */
   save(): string {
     const payload: SerializedRoomClient = {
-      version: 2,
-      assignedReplicaId: this.assignedReplicaId,
-      docJson: this.doc.save(),
-      pendingEdits: this.pendingEdits,
+      version: 3,
+      committedOps: this.committedDoc.getOpLog(),
+      unsyncedOps: this.unsyncedOps,
     };
     return JSON.stringify(payload);
   }
 
   static load(raw: string): RoomClient {
     const parsed = JSON.parse(raw) as Partial<SerializedRoomClient>;
-    if (parsed.version === 2 && typeof parsed.docJson === "string") {
-      const assigned =
-        typeof parsed.assignedReplicaId === "number" && parsed.assignedReplicaId >= 2
-          ? parsed.assignedReplicaId
-          : null;
-      const doc = FugueDoc.load(parsed.docJson, assigned ?? PROVISIONAL_REPLICA_ID);
-      const pending = Array.isArray(parsed.pendingEdits) ? parsed.pendingEdits : [];
-      return new RoomClient(assigned, doc, pending);
+    if (
+      parsed.version === 3 &&
+      Array.isArray(parsed.committedOps) &&
+      Array.isArray(parsed.unsyncedOps)
+    ) {
+      return new RoomClient(parsed.committedOps, parsed.unsyncedOps);
     }
-    // Legacy v1 FugueDoc snapshot fallback -> force fresh replicaId on next welcome
-    const doc = FugueDoc.load(raw, PROVISIONAL_REPLICA_ID);
-    return new RoomClient(null, doc, []);
+    // Legacy v1/v2 fallback: load committed ops safely without restoring any replicaId
+    const legacy = FugueDoc.load(
+      typeof (parsed as { docJson?: unknown }).docJson === "string"
+        ? (parsed as { docJson: string }).docJson
+        : raw,
+      PROVISIONAL_REPLICA_ID,
+    );
+    return new RoomClient([], legacy.getOpLog());
   }
 }
