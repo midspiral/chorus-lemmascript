@@ -12,6 +12,11 @@ import {
 } from "./protocol";
 
 const THEME_KEY = "chorus_theme_cf";
+const MOBILE_MEDIA = "(max-width: 780px)";
+
+function isMobileViewport(): boolean {
+  return typeof window !== "undefined" && window.matchMedia(MOBILE_MEDIA).matches;
+}
 
 function readInitialTheme(): "light" | "dark" {
   try {
@@ -240,7 +245,7 @@ export function App() {
   }, []);
 
   // Workspace
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport());
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesLoaded, setNotesLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -782,6 +787,7 @@ export function App() {
       setSelectedId(created.id);
       setPreviewMode(false);
       setNotice(null);
+      if (isMobileViewport()) setSidebarOpen(false);
     } catch (err) {
       setNotice({ kind: "denied", text: err instanceof Error ? err.message : String(err) });
     }
@@ -789,6 +795,14 @@ export function App() {
 
   return (
     <div className="shell">
+      {sidebarOpen && (
+        <div
+          className="rail-backdrop"
+          aria-hidden="true"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
       {/* ── Borderless Sidebar ──────────────────────────────────────────── */}
       <aside className={`rail ${sidebarOpen ? "" : "collapsed"}`}>
         <div className="rail-head">
@@ -819,6 +833,7 @@ export function App() {
               onClick={() => {
                 setSelectedId(n.id);
                 setNotice(null);
+                if (isMobileViewport()) setSidebarOpen(false);
               }}
             >
               <div className="doc-row-title">{n.title || "Untitled"}</div>
