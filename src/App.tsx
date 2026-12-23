@@ -1,0 +1,1231 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { applyTextDiff, FugueDoc, type FugueOp } from "fugue-lemmascript";
+import { MarkdownPreview } from "./markdown";
+import {
+  isValidEmail,
+  type ClientRoomMessage,
+  type IndexServerMessage,
+  type NoteSummary,
+  type PresencePeer,
+  type Role,
+  type ServerRoomMessage,
+} from "./protocol";
+
+const THEME_KEY = "chorus_theme_cf";
+
+function readInitialTheme(): "light" | "dark" {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore
+  }
+  return "light";
+}
+
+function wordCount(text: string): number {
+  const t = text.trim();
+  return t ? t.split(/\s+/).length : 0;
+}
+
+function wsOrigin(): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}`;
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+// ── Minimalist Icons (Fixed 16x16 footprint, zero layout shift) ─────────────
+
+function SidebarIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <line x1="9" y1="4" x2="9" y2="20" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+function ThemeIcon({ theme }: { theme: "light" | "dark" }) {
+  return theme === "light" ? (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  ) : (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+    </svg>
+  );
+}
+
+function SyncIcon({ state }: { state: "synced" | "syncing" | "offline" }) {
+  if (state === "offline") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M2 2l20 20" />
+        <path d="M6.5 19H18a4 4 0 0 0 .9-7.9A5.5 5.5 0 0 0 9.6 6.2" />
+        <path d="M5.5 9.6A4.5 4.5 0 0 0 6.5 19" />
+      </svg>
+    );
+  }
+  if (state === "syncing") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M17.5 19H9a5 5 0 1 1 .9-9.9 6 6 0 0 1 11.4 2.1A4 4 0 0 1 17.5 19Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M17.5 19H9a5 5 0 1 1 .9-9.9 6 6 0 0 1 11.4 2.1A4 4 0 0 1 17.5 19Z" />
+      <path d="m9.5 14 2 2 4-4" />
+    </svg>
+  );
+}
+
+function PreviewIcon({ preview }: { preview: boolean }) {
+  return preview ? (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  ) : (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+      <circle cx="12" cy="12" r="2.5" />
+    </svg>
+  );
+}
+
+export function App() {
+  // Theme (Light default, persisted)
+  const [theme, setTheme] = useState<"light" | "dark">(readInitialTheme);
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+  const toggleTheme = () => setTheme((t) => (t === "light" ? "dark" : "light"));
+
+  // Auth (Email OTP)
+  const [email, setEmail] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authStep, setAuthStep] = useState<"email" | "code">("email");
+  const [emailInput, setEmailInput] = useState("");
+  const [codeInput, setCodeInput] = useState("");
+  const [devCode, setDevCode] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiJson<{ email: string | null }>("/api/auth/me")
+      .then((res) => setEmail(res.email))
+      .catch(() => setEmail(null))
+      .finally(() => setAuthReady(true));
+  }, []);
+
+  // Workspace
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [notesLoaded, setNotesLoaded] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [previewMode, setPreviewMode] = useState(false);
+  const [online, setOnline] = useState(true);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [peers, setPeers] = useState<PresencePeer[]>([]);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<Role>("editor");
+  const [shareMsg, setShareMsg] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
+
+  // Active FugueDoc state
+  const [docText, setDocText] = useState("");
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+
+  const docRef = useRef<FugueDoc | null>(null);
+  const roomWsRef = useRef<WebSocket | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editingTitleIdRef = useRef<string | null>(null);
+  const renameTimerRef = useRef<number | null>(null);
+
+  const storageKey = useCallback(
+    (noteId: string) => `chorus_doc_${noteId}_${email ?? ""}`,
+    [email],
+  );
+  const replicaKey = useCallback(
+    (noteId: string) => `chorus_rep_${noteId}_${email ?? ""}`,
+    [email],
+  );
+
+  const persistLocalDoc = useCallback(
+    (noteId: string, doc: FugueDoc) => {
+      try {
+        sessionStorage.setItem(storageKey(noteId), doc.save());
+        sessionStorage.setItem(replicaKey(noteId), String(doc.replicaId));
+      } catch {
+        // ignore quota errors
+      }
+    },
+    [replicaKey, storageKey],
+  );
+
+  const syncUiFromDoc = useCallback(() => {
+    const doc = docRef.current;
+    setDocText(doc ? doc.toString() : "");
+    setCanUndo(doc ? doc.canUndo() : false);
+    setCanRedo(doc ? doc.canRedo() : false);
+  }, []);
+
+  /**
+   * Apply remote Fugue ops while preserving the user's textarea caret via
+   * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
+   */
+  const applyRemoteWithAnchoredCaret = useCallback(
+    (noteId: string, ops: FugueOp[]) => {
+      const doc = docRef.current;
+      if (!doc || ops.length === 0) return;
+      const el = textareaRef.current;
+      const focused = el && document.activeElement === el;
+      const startAnchor = focused ? doc.createAnchor(el.selectionStart, "right") : null;
+      const endAnchor = focused ? doc.createAnchor(el.selectionEnd, "right") : null;
+
+      doc.applyRemoteOps(ops);
+      persistLocalDoc(noteId, doc);
+      syncUiFromDoc();
+
+      if (focused && startAnchor && endAnchor) {
+        const nextStart = doc.resolveAnchor(startAnchor);
+        const nextEnd = doc.resolveAnchor(endAnchor);
+        requestAnimationFrame(() => {
+          if (textareaRef.current && document.activeElement === textareaRef.current) {
+            textareaRef.current.setSelectionRange(nextStart, nextEnd);
+          }
+        });
+      }
+    },
+    [persistLocalDoc, syncUiFromDoc],
+  );
+
+  // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
+  useEffect(() => {
+    if (!email) {
+      setNotes([]);
+      setNotesLoaded(false);
+      setSelectedId(null);
+      return;
+    }
+
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const applyIncomingNotes = (list: NoteSummary[]) => {
+      setNotes((prev) =>
+        list.map((item) => {
+          if (item.id === editingTitleIdRef.current) {
+            const local = prev.find((p) => p.id === item.id);
+            if (local) return { ...item, title: local.title };
+          }
+          return item;
+        }),
+      );
+      setNotesLoaded(true);
+      setSelectedId((prev) => {
+        if (prev && list.some((n) => n.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
+    };
+
+    // Initial HTTP fetch for instant first paint, followed by live WS push
+    apiJson<{ notes: NoteSummary[] }>("/api/notes")
+      .then((res) => {
+        if (!closed) applyIncomingNotes(res.notes);
+      })
+      .catch(() => {});
+
+    const connect = () => {
+      if (closed) return;
+      ws = new WebSocket(`${wsOrigin()}/api/index/ws`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as IndexServerMessage;
+          if (msg.type === "notes") applyIncomingNotes(msg.notes);
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1500);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }, [email]);
+
+  // ── Load local FugueDoc snapshot when selected note changes ───────────────
+  useEffect(() => {
+    setPeers([]);
+    if (!email || !selectedId) {
+      docRef.current = null;
+      syncUiFromDoc();
+      return;
+    }
+    try {
+      const saved = sessionStorage.getItem(storageKey(selectedId));
+      if (saved) {
+        docRef.current = FugueDoc.load(saved);
+        syncUiFromDoc();
+        return;
+      }
+    } catch {
+      // ignore corrupt local snapshot
+    }
+    const cachedReplica = Number(sessionStorage.getItem(replicaKey(selectedId)) || "0");
+    docRef.current = new FugueDoc(cachedReplica >= 2 ? cachedReplica : 2);
+    syncUiFromDoc();
+  }, [email, replicaKey, selectedId, storageKey, syncUiFromDoc]);
+
+  // ── Live NoteRoom WebSocket + Dotted Version Vector Delta Sync ────────────
+  useEffect(() => {
+    if (!email || !selectedId || !online) {
+      roomWsRef.current?.close();
+      roomWsRef.current = null;
+      setWsConnected(false);
+      setPeers([]);
+      return;
+    }
+
+    let closed = false;
+    let retryTimer: number | null = null;
+    const noteId = selectedId;
+
+    const connect = () => {
+      if (closed) return;
+      const hasSavedDoc = Boolean(sessionStorage.getItem(storageKey(noteId)));
+      const cachedReplica = hasSavedDoc
+        ? Number(sessionStorage.getItem(replicaKey(noteId)) || "0")
+        : 0;
+      const qs = cachedReplica >= 2 ? `?replicaId=${cachedReplica}` : "";
+      const ws = new WebSocket(`${wsOrigin()}/api/notes/${encodeURIComponent(noteId)}/ws${qs}`);
+      roomWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (closed) return;
+        setWsConnected(true);
+        const doc = docRef.current ?? new FugueDoc(cachedReplica >= 2 ? cachedReplica : 2);
+        docRef.current = doc;
+        const msg: ClientRoomMessage = { type: "sync", syncState: doc.getSyncState() };
+        ws.send(JSON.stringify(msg));
+      };
+
+      ws.onmessage = (ev) => {
+        if (closed) return;
+        let msg: ServerRoomMessage;
+        try {
+          msg = JSON.parse(String(ev.data)) as ServerRoomMessage;
+        } catch {
+          return;
+        }
+
+        if (msg.type === "welcome") {
+          // Ensure local FugueDoc uses the server-assigned unique replicaId
+          let doc = docRef.current;
+          if (!doc || doc.replicaId !== msg.replicaId) {
+            const rebuilt = new FugueDoc(msg.replicaId);
+            if (doc) rebuilt.applyRemoteOps(doc.getOpLog());
+            doc = rebuilt;
+            docRef.current = doc;
+          }
+          sessionStorage.setItem(replicaKey(noteId), String(msg.replicaId));
+
+          // 1. Apply only missing ops from server (with anchored caret preservation)
+          if (msg.delta.length > 0) {
+            applyRemoteWithAnchoredCaret(noteId, msg.delta);
+          } else {
+            persistLocalDoc(noteId, doc);
+            syncUiFromDoc();
+          }
+
+          // 2. Push only ops the server is missing (offline reconnect DVV delta!)
+          const localDelta = doc.exportDelta(msg.serverSyncState);
+          if (localDelta.length > 0 && ws.readyState === WebSocket.OPEN) {
+            const out: ClientRoomMessage = { type: "ops", ops: localDelta };
+            ws.send(JSON.stringify(out));
+          }
+
+          setPeers(msg.peers);
+          setNotes((prev) =>
+            prev.map((n) => {
+              if (n.id !== msg.note.id) return n;
+              if (n.id === editingTitleIdRef.current) {
+                return { ...msg.note, title: n.title };
+              }
+              return msg.note;
+            }),
+          );
+          return;
+        }
+
+        if (msg.type === "ops") {
+          applyRemoteWithAnchoredCaret(noteId, msg.ops);
+          return;
+        }
+
+        if (msg.type === "meta") {
+          setNotes((prev) =>
+            prev.map((n) => {
+              if (n.id !== msg.note.id) return n;
+              if (n.id === editingTitleIdRef.current) {
+                return { ...msg.note, title: n.title };
+              }
+              return msg.note;
+            }),
+          );
+          return;
+        }
+
+        if (msg.type === "presence") {
+          setPeers(msg.peers);
+          return;
+        }
+
+        if (msg.type === "rejected") {
+          setNotice({ kind: "denied", text: msg.reason });
+          if (msg.myRole === null) {
+            // Access revoked — remove local snapshot & burn cached replica ID
+            try {
+              sessionStorage.removeItem(storageKey(noteId));
+              sessionStorage.removeItem(replicaKey(noteId));
+            } catch {
+              // ignore
+            }
+          } else if (docRef.current) {
+            // Downgraded to viewer — rebuild doc strictly from canonical server ops
+            const fresh = new FugueDoc(docRef.current.replicaId);
+            fresh.applyRemoteOps(msg.fullOps);
+            docRef.current = fresh;
+            persistLocalDoc(noteId, fresh);
+            syncUiFromDoc();
+          }
+          return;
+        }
+
+        if (msg.type === "deleted") {
+          try {
+            sessionStorage.removeItem(storageKey(noteId));
+            sessionStorage.removeItem(replicaKey(noteId));
+          } catch {
+            // ignore
+          }
+          setNotice({ kind: "denied", text: "This note was deleted." });
+        }
+      };
+
+      ws.onclose = () => {
+        if (roomWsRef.current === ws) {
+          roomWsRef.current = null;
+          setWsConnected(false);
+        }
+        if (!closed && online) {
+          retryTimer = window.setTimeout(connect, 1200);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      roomWsRef.current?.close();
+      roomWsRef.current = null;
+      setWsConnected(false);
+    };
+  }, [
+    applyRemoteWithAnchoredCaret,
+    email,
+    online,
+    persistLocalDoc,
+    replicaKey,
+    selectedId,
+    storageKey,
+    syncUiFromDoc,
+  ]);
+
+  // Keyboard shortcuts: Cmd/Ctrl + \ toggles sidebar
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        setSidebarOpen((o) => !o);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const sendLocalOps = (ops: FugueOp[]) => {
+    if (!selectedId || !docRef.current || ops.length === 0) return;
+    persistLocalDoc(selectedId, docRef.current);
+    syncUiFromDoc();
+    const ws = roomWsRef.current;
+    if (online && ws && ws.readyState === WebSocket.OPEN) {
+      const msg: ClientRoomMessage = { type: "ops", ops };
+      ws.send(JSON.stringify(msg));
+    }
+  };
+
+  const sendCursorAnchor = () => {
+    const doc = docRef.current;
+    const el = textareaRef.current;
+    const ws = roomWsRef.current;
+    if (!doc || !el || !online || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const anchor = doc.createAnchor(el.selectionStart, "right");
+    const msg: ClientRoomMessage = { type: "cursor", anchor };
+    ws.send(JSON.stringify(msg));
+  };
+
+  if (!authReady) return null;
+
+  // ── Email OTP Sign-In ─────────────────────────────────────────────────────
+  if (!email) {
+    return (
+      <div className="auth-page">
+        <div className="corner-toggle">
+          <button
+            className="icon-btn"
+            onClick={toggleTheme}
+            title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+            aria-label="Toggle theme"
+          >
+            <ThemeIcon theme={theme} />
+          </button>
+        </div>
+
+        <div className="auth-card">
+          <div className="mark">C</div>
+          <h1>Chorus</h1>
+          <p className="auth-sub">Collaborative notes.</p>
+
+          {authStep === "email" ? (
+            <form
+              className="auth-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setAuthError(null);
+                if (!isValidEmail(emailInput)) {
+                  setAuthError("Please enter a valid email address.");
+                  return;
+                }
+                setAuthBusy(true);
+                try {
+                  const res = await apiJson<{ ok: true; devCode?: string }>("/api/auth/start", {
+                    method: "POST",
+                    body: JSON.stringify({ email: emailInput }),
+                  });
+                  setDevCode(res.devCode ?? null);
+                  setCodeInput("");
+                  setAuthStep("code");
+                } catch (err) {
+                  setAuthError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setAuthBusy(false);
+                }
+              }}
+            >
+              <input
+                className="input-field"
+                type="email"
+                autoFocus
+                required
+                placeholder="Email"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+              />
+              {authError && <div className="inline-banner denied">{authError}</div>}
+              <button className="primary-btn" type="submit" disabled={authBusy}>
+                {authBusy ? "Sending code…" : "Continue"}
+              </button>
+            </form>
+          ) : (
+            <form
+              className="auth-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setAuthError(null);
+                setAuthBusy(true);
+                try {
+                  const res = await apiJson<{ ok: true; email: string }>("/api/auth/verify", {
+                    method: "POST",
+                    body: JSON.stringify({ code: codeInput }),
+                  });
+                  setEmail(res.email);
+                  setAuthStep("email");
+                  setDevCode(null);
+                  setCodeInput("");
+                } catch (err) {
+                  setAuthError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setAuthBusy(false);
+                }
+              }}
+            >
+              <input
+                className="input-field otp-input"
+                type="text"
+                inputMode="numeric"
+                autoFocus
+                required
+                maxLength={6}
+                placeholder="000000"
+                value={codeInput}
+                onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              />
+              {devCode && (
+                <div className="dev-code-hint">
+                  <span>
+                    Local dev code: <code>{devCode}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="text-link"
+                    onClick={() => setCodeInput(devCode)}
+                  >
+                    Fill
+                  </button>
+                </div>
+              )}
+              {authError && <div className="inline-banner denied">{authError}</div>}
+              <button className="primary-btn" type="submit" disabled={authBusy}>
+                {authBusy ? "Verifying…" : "Sign in"}
+              </button>
+              <div className="auth-foot">
+                <span>{emailInput.trim().toLowerCase()}</span>
+                <button
+                  type="button"
+                  className="text-link"
+                  onClick={() => {
+                    setAuthStep("email");
+                    setAuthError(null);
+                    setDevCode(null);
+                  }}
+                >
+                  Change email
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const activeNote = notes.find((n) => n.id === selectedId) ?? null;
+  const filteredNotes = notes.filter((n) =>
+    n.title.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+  const isViewer = activeNote?.myRole === "viewer";
+  const isOwner = activeNote?.myRole === "owner";
+
+  // Unique remote live peers for header presence stack
+  const liveRemotePeers = peers.filter(
+    (p, idx, arr) =>
+      p.email !== email && arr.findIndex((x) => x.email === p.email) === idx,
+  );
+
+  const syncState: "synced" | "syncing" | "offline" = !online
+    ? "offline"
+    : wsConnected
+      ? "synced"
+      : "syncing";
+
+  const syncTitle = !online
+    ? "Offline (edits saved locally) — click to reconnect & merge"
+    : wsConnected
+      ? "Live sync connected — click to work offline"
+      : "Connecting…";
+
+  const handleCreateNote = async () => {
+    try {
+      const created = await apiJson<NoteSummary>("/api/notes", {
+        method: "POST",
+        body: JSON.stringify({ title: "Untitled" }),
+      });
+      setNotes((prev) => [created, ...prev.filter((n) => n.id !== created.id)]);
+      setNotesLoaded(true);
+      setSelectedId(created.id);
+      setPreviewMode(false);
+      setNotice(null);
+    } catch (err) {
+      setNotice({ kind: "denied", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  return (
+    <div className="shell">
+      {/* ── Borderless Sidebar ──────────────────────────────────────────── */}
+      <aside className={`rail ${sidebarOpen ? "" : "collapsed"}`}>
+        <div className="rail-head">
+          <span className="wordmark">Chorus</span>
+          <button
+            className="icon-btn"
+            onClick={handleCreateNote}
+            title="New note"
+            aria-label="New note"
+          >
+            <PlusIcon />
+          </button>
+        </div>
+
+        <div className="rail-search">
+          <input
+            placeholder="Search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+
+        <div className="doc-list">
+          {filteredNotes.map((n) => (
+            <button
+              key={n.id}
+              className={`doc-row ${n.id === selectedId ? "active" : ""}`}
+              onClick={() => {
+                setSelectedId(n.id);
+                setNotice(null);
+              }}
+            >
+              <div className="doc-row-title">{n.title || "Untitled"}</div>
+              <div className="doc-row-sub">
+                <span>{n.members.length > 1 ? `${n.members.length} people` : "Private"}</span>
+                {n.myRole !== "owner" && <span>{n.myRole}</span>}
+              </div>
+            </button>
+          ))}
+
+          {filteredNotes.length === 0 && (
+            <div style={{ padding: "14px 10px", fontSize: 12.5, color: "var(--placeholder)" }}>
+              {notes.length === 0 ? "No notes yet." : "No matches."}
+            </div>
+          )}
+        </div>
+
+        <div className="rail-foot">
+          <span className="rail-email" title={email}>
+            {email}
+          </span>
+          <button
+            className="ghost-text-btn"
+            onClick={async () => {
+              await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+              setEmail(null);
+              setNotes([]);
+              setSelectedId(null);
+            }}
+          >
+            Sign out
+          </button>
+        </div>
+      </aside>
+
+      {/* ── Dropbox Paper Canvas ────────────────────────────────────────── */}
+      <main className="paper-main">
+        <header className="paper-header">
+          <div className="header-group">
+            <button
+              className="icon-btn"
+              onClick={() => setSidebarOpen((o) => !o)}
+              title="Toggle sidebar (⌘\)"
+              aria-label="Toggle sidebar"
+            >
+              <SidebarIcon />
+            </button>
+          </div>
+
+          <div className="header-group">
+            {activeNote && (
+              <>
+                {liveRemotePeers.length > 0 ? (
+                  <div className="avatar-stack">
+                    {liveRemotePeers.slice(0, 4).map((p) => {
+                      const pos =
+                        p.anchor && docRef.current ? docRef.current.resolveAnchor(p.anchor) : null;
+                      return (
+                        <span
+                          key={p.email}
+                          className="avatar-dot live"
+                          style={{ background: p.color }}
+                          title={
+                            pos !== null
+                              ? `${p.email} · live (cursor at ${pos})`
+                              : `${p.email} · live`
+                          }
+                        >
+                          {p.email[0]}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  activeNote.members.length > 1 && (
+                    <div className="avatar-stack">
+                      {activeNote.members.slice(0, 4).map((m) => (
+                        <span key={m.email} className="avatar-dot" title={`${m.email} (${m.role})`}>
+                          {m.email[0]}
+                        </span>
+                      ))}
+                    </div>
+                  )
+                )}
+
+                <button
+                  className="pill-btn"
+                  onClick={() => {
+                    setShareMsg(null);
+                    setShareOpen(true);
+                  }}
+                >
+                  Share
+                </button>
+
+                <button
+                  className={`icon-btn ${
+                    syncState === "offline"
+                      ? "sync-off"
+                      : syncState === "syncing"
+                        ? "sync-busy"
+                        : "sync-idle"
+                  }`}
+                  onClick={() => setOnline((v) => !v)}
+                  title={syncTitle}
+                  aria-label={syncTitle}
+                >
+                  <SyncIcon state={syncState} />
+                </button>
+
+                <button
+                  className={`icon-btn ${previewMode ? "active" : ""}`}
+                  onClick={() => setPreviewMode((p) => !p)}
+                  title={previewMode ? "Edit" : "Preview Markdown"}
+                  aria-label={previewMode ? "Edit" : "Preview Markdown"}
+                >
+                  <PreviewIcon preview={previewMode} />
+                </button>
+              </>
+            )}
+
+            <button
+              className="icon-btn"
+              onClick={toggleTheme}
+              title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+              aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+            >
+              <ThemeIcon theme={theme} />
+            </button>
+          </div>
+        </header>
+
+        <div className="paper-scroll">
+          <div className="paper-sheet">
+            {notice && (
+              <div className={`inline-banner ${notice.kind}`}>
+                <span>{notice.text}</span>
+                <button className="ghost-text-btn" onClick={() => setNotice(null)}>
+                  ×
+                </button>
+              </div>
+            )}
+
+            {activeNote ? (
+              <>
+                <input
+                  className="paper-title"
+                  value={activeNote.title}
+                  readOnly={isViewer}
+                  placeholder="Untitled"
+                  onFocus={() => {
+                    editingTitleIdRef.current = activeNote.id;
+                  }}
+                  onBlur={() => {
+                    if (editingTitleIdRef.current === activeNote.id) {
+                      editingTitleIdRef.current = null;
+                    }
+                  }}
+                  onChange={(e) => {
+                    const nextTitle = e.target.value;
+                    const noteId = activeNote.id;
+                    editingTitleIdRef.current = noteId;
+                    setNotes((prev) =>
+                      prev.map((n) => (n.id === noteId ? { ...n, title: nextTitle } : n)),
+                    );
+                    if (renameTimerRef.current) window.clearTimeout(renameTimerRef.current);
+                    renameTimerRef.current = window.setTimeout(async () => {
+                      try {
+                        await apiJson(`/api/notes/${encodeURIComponent(noteId)}`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ title: nextTitle }),
+                        });
+                      } catch (err) {
+                        setNotice({
+                          kind: "denied",
+                          text: err instanceof Error ? err.message : String(err),
+                        });
+                      }
+                    }, 300);
+                  }}
+                />
+
+                {previewMode ? (
+                  <MarkdownPreview text={docText} />
+                ) : (
+                  <textarea
+                    ref={textareaRef}
+                    className="paper-body"
+                    value={docText}
+                    readOnly={isViewer && online}
+                    placeholder={isViewer ? "View-only note." : "Start writing…"}
+                    onSelect={sendCursorAnchor}
+                    onKeyUp={sendCursorAnchor}
+                    onClick={sendCursorAnchor}
+                    onChange={(e) => {
+                      if (!docRef.current) return;
+                      const ops = applyTextDiff(docRef.current, e.target.value);
+                      if (ops.length > 0) sendLocalOps(ops);
+                      sendCursorAnchor();
+                    }}
+                  />
+                )}
+              </>
+            ) : notesLoaded ? (
+              <div className="empty-paper">
+                <h2>Write Together</h2>
+                <p>
+                  Create a note and invite collaborators by email. Edits merge in real time with
+                  Fugue CRDT, even across offline sessions. Backed by LemmaScript and Cloudflare.
+                </p>
+                <button
+                  className="primary-btn"
+                  style={{ padding: "10px 20px" }}
+                  onClick={handleCreateNote}
+                >
+                  New note
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {activeNote && (
+          <footer className="paper-footer">
+            <span>{wordCount(docText)} words</span>
+            <div className="header-group">
+              {canUndo && (
+                <button
+                  className="ghost-text-btn"
+                  onClick={() => docRef.current && sendLocalOps(docRef.current.undo())}
+                >
+                  Undo
+                </button>
+              )}
+              {canRedo && (
+                <button
+                  className="ghost-text-btn"
+                  onClick={() => docRef.current && sendLocalOps(docRef.current.redo())}
+                >
+                  Redo
+                </button>
+              )}
+            </div>
+          </footer>
+        )}
+      </main>
+
+      {/* ── Share by Email Modal ────────────────────────────────────────── */}
+      {shareOpen && activeNote && (
+        <div className="modal-backdrop" onClick={() => setShareOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Share &ldquo;{activeNote.title || "Untitled"}&rdquo;</h3>
+              <button className="ghost-text-btn" onClick={() => setShareOpen(false)}>
+                Done
+              </button>
+            </div>
+
+            {shareMsg && (
+              <div className={`inline-banner ${shareMsg.kind}`} style={{ marginBottom: 14 }}>
+                <span>{shareMsg.text}</span>
+                <button className="ghost-text-btn" onClick={() => setShareMsg(null)}>
+                  ×
+                </button>
+              </div>
+            )}
+
+            <div className="member-list">
+              {activeNote.members.map((m) => (
+                <div className="member-row" key={m.email}>
+                  <span className="member-email" title={m.email}>
+                    {m.email}
+                    {m.email === email ? " (you)" : ""}
+                  </span>
+                  <div className="member-controls">
+                    <select
+                      className="role-select"
+                      value={m.role}
+                      disabled={!isOwner}
+                      onChange={async (e) => {
+                        const nextRole = e.target.value as Role;
+                        setShareMsg(null);
+                        try {
+                          await apiJson(
+                            `/api/notes/${encodeURIComponent(activeNote.id)}/members`,
+                            {
+                              method: "POST",
+                              body: JSON.stringify({ email: m.email, role: nextRole }),
+                            },
+                          );
+                        } catch (err) {
+                          setShareMsg({
+                            kind: "denied",
+                            text: err instanceof Error ? err.message : String(err),
+                          });
+                        }
+                      }}
+                    >
+                      <option value="owner">Owner</option>
+                      <option value="editor">Editor</option>
+                      <option value="viewer">Viewer</option>
+                    </select>
+                    {isOwner && (
+                      <button
+                        className="ghost-text-btn danger"
+                        onClick={async () => {
+                          setShareMsg(null);
+                          try {
+                            await apiJson(
+                              `/api/notes/${encodeURIComponent(activeNote.id)}/members/${encodeURIComponent(m.email)}`,
+                              { method: "DELETE" },
+                            );
+                          } catch (err) {
+                            setShareMsg({
+                              kind: "denied",
+                              text: err instanceof Error ? err.message : String(err),
+                            });
+                          }
+                        }}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {isOwner && (
+              <form
+                className="invite-form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setShareMsg(null);
+                  const target = inviteEmail.trim().toLowerCase();
+                  if (!isValidEmail(target)) {
+                    setShareMsg({ kind: "denied", text: "Please enter a valid email address." });
+                    return;
+                  }
+                  try {
+                    await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}/members`, {
+                      method: "POST",
+                      body: JSON.stringify({ email: target, role: inviteRole }),
+                    });
+                    setInviteEmail("");
+                    setShareMsg({ kind: "ok", text: `Invited ${target}.` });
+                  } catch (err) {
+                    setShareMsg({
+                      kind: "denied",
+                      text: err instanceof Error ? err.message : String(err),
+                    });
+                  }
+                }}
+              >
+                <input
+                  className="input-field"
+                  style={{ flex: 1, padding: "8px 11px", fontSize: 13 }}
+                  type="email"
+                  placeholder="name@domain.com"
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                />
+                <select
+                  className="role-select"
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as Role)}
+                >
+                  <option value="editor">Editor</option>
+                  <option value="viewer">Viewer</option>
+                  <option value="owner">Owner</option>
+                </select>
+                <button
+                  className="primary-btn"
+                  type="submit"
+                  style={{ padding: "8px 14px", fontSize: 13 }}
+                >
+                  Invite
+                </button>
+              </form>
+            )}
+
+            {isOwner && (
+              <div className="modal-danger">
+                <span>Delete this note</span>
+                <button
+                  className="ghost-text-btn danger"
+                  onClick={async () => {
+                    try {
+                      await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}`, {
+                        method: "DELETE",
+                      });
+                      setShareOpen(false);
+                    } catch (err) {
+                      setShareMsg({
+                        kind: "denied",
+                        text: err instanceof Error ? err.message : String(err),
+                      });
+                    }
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

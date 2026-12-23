@@ -1,0 +1,14 @@
+# Copy to `.dev.vars` for local `npm run dev` testing (never commit `.dev.vars`).
+#
+# Option A: Keyless local dev OTP (returns a 6-digit dev code in the UI on localhost):
+DEV_AUTH=local
+AUTH_SECRET=replace-with-a-long-random-secret-at-least-16-chars
+
+# Option B: Real Resend Email OTP (free tier: 3,000 emails/month):
+# RESEND_API_KEY=re_...
+# EMAIL_FROM=Chorus <noreply@yourdomain.com>
+
+# Option C: Real Stytch Consumer Email OTP:
+# STYTCH_ENV=test
+# STYTCH_PROJECT_ID=project-test-...
+# STYTCH_SECRET=secret-test-...

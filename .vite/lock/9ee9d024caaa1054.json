@@ -1,0 +1,14 @@
+{
+  "command": "dev",
+  "root": "/Users/namin/code/kitq/chorus-lemmascript",
+  "configFile": null,
+  "mode": "development",
+  "pid": 10031,
+  "startTime": "darwin:Wed Dec 23 06:05:08 2026",
+  "urls": {
+    "local": [
+      "http://127.0.0.1:5173/"
+    ],
+    "network": []
+  }
+}

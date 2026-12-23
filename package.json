@@ -1,0 +1,37 @@
+{
+  "name": "chorus-lemmascript",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-first real-time collaborative notes showcasing fugue-lemmascript on Cloudflare Workers + SQLite Durable Objects + Hibernatable WebSockets.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "deploy": "npm run build && wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "quint:check": "node scripts/quint-check.mjs",
+    "test": "npm run build && tsx --test test/*.test.ts",
+    "test:mbt": "npm run build && tsx test/mbt.ts",
+    "verify:all": "npm test && npm run quint:check && npm run test:mbt"
+  },
+  "dependencies": {
+    "fugue-lemmascript": "file:../fugue-lemmascript",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "1.70.2",
+    "@cloudflare/workers-types": "5.20261129.1",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.1",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "miniflare": "5.20261127.1-beta",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "wrangler": "4.169.1"
+  }
+}
