@@ -6,7 +6,7 @@ import test from "node:test";
 import { FugueDoc, type FugueOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { IndexServerMessage, NoteSummary, ServerRoomMessage } from "../src/protocol.js";
-import { RoomClient } from "../src/roomClient.js";
+import { chunkOps, RoomClient } from "../src/roomClient.js";
 
 class CookieJar {
   private cookies = new Map<string, string>();
@@ -245,12 +245,50 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       body: JSON.stringify({ code: wrongCode }),
     });
     assert.equal(fifth.status, 429);
+    // Re-presenting saved cookie with the CORRECT code must now fail!
     bruteJar.set("chorus_otp", bruteOtpCookie);
     const afterCap = await api(bruteJar, "/api/auth/verify", {
       method: "POST",
       body: JSON.stringify({ code: bruteCode }),
     });
     assert.equal(afterCap.status, 401);
+
+    //    (d2) Cross-challenge per-email failed-attempt cap (10 total failed attempts / 10 min):
+    //         5 more wrong attempts on a 2nd challenge reach 10 total -> 3rd challenge is locked (429)!
+    const bruteStart2 = await api(bruteJar, "/api/auth/start", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.12" },
+      body: JSON.stringify({ email: "brute@example.com" }),
+    });
+    assert.equal(bruteStart2.status, 200);
+    const { devCode: bruteCode2 } = (await bruteStart2.json()) as { devCode: string };
+    const wrongCode2 = bruteCode2 === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 4; i++) {
+      const r = await api(bruteJar, "/api/auth/verify", {
+        method: "POST",
+        body: JSON.stringify({ code: wrongCode2 }),
+      });
+      assert.equal(r.status, 401);
+    }
+    const tenthFailed = await api(bruteJar, "/api/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ code: wrongCode2 }),
+    });
+    assert.equal(tenthFailed.status, 429);
+
+    // Even a brand-new 3rd challenge for brute@example.com is blocked from verification until window resets
+    const bruteStart3 = await api(bruteJar, "/api/auth/start", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.13" },
+      body: JSON.stringify({ email: "brute@example.com" }),
+    });
+    assert.equal(bruteStart3.status, 200);
+    const { devCode: bruteCode3 } = (await bruteStart3.json()) as { devCode: string };
+    const blockedThird = await api(bruteJar, "/api/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ code: bruteCode3 }),
+    });
+    assert.equal(blockedThird.status, 429);
 
     //    (e) Per-(IP, email) rate limit isolates victim from an attacker IP!
     const attackerRateJar = new CookieJar();
@@ -712,6 +750,137 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       emojiCaretClient.offsetToUtf16(emojiCaretClient.resolveAnchor(emojiRedo.caretAnchor)),
       2,
     );
+
+    // 9f. Undo/redo survives reconnect AND offline re-IDing!
+    const undoNoteRes = await api(aliceJar, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Undo Reconnect Note" }),
+    });
+    const undoNote = (await undoNoteRes.json()) as NoteSummary;
+    const uClient = new RoomClient();
+    const uWs1 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${undoNote.id}/ws`);
+    uWs1.send({ type: "sync", syncState: uClient.getSyncStateForHandshake() });
+    uClient.onWelcome(
+      (await uWs1.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    );
+    await sendAndAck(uWs1, uClient, uClient.insert(0, "hello").opsToSend);
+    await sendAndAck(uWs1, uClient, uClient.insert(5, "!").opsToSend);
+    // Disconnect and reconnect with a brand-new replicaId -> undo MUST still work!
+    uWs1.close();
+    uClient.onDisconnect();
+    uClient.insert(6, " offline");
+    const uWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${undoNote.id}/ws`);
+    uWs2.send({ type: "sync", syncState: uClient.getSyncStateForHandshake() });
+    const uWelcome2 = (await uWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    const { opsToSend: remappedOffline } = uClient.onWelcome(uWelcome2);
+    await sendAndAck(uWs2, uClient, remappedOffline);
+    assert.equal(uClient.getText(), "hello! offline");
+    assert.equal(uClient.canUndo(), true);
+    // Undo offline edit (whose IDs were remapped during onWelcome!)
+    await sendAndAck(uWs2, uClient, uClient.undo().opsToSend);
+    assert.equal(uClient.getText(), "hello!");
+    // Undo pre-disconnect edit "!"
+    await sendAndAck(uWs2, uClient, uClient.undo().opsToSend);
+    assert.equal(uClient.getText(), "hello");
+    // Redo "!"
+    await sendAndAck(uWs2, uClient, uClient.redo().opsToSend);
+    assert.equal(uClient.getText(), "hello!");
+    uWs2.close();
+
+    // 9g. Live duplicate tab dropping unsynced draft prevents "hi there there" doubling!
+    const cloneNoteRes = await api(aliceJar, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Clone Draft Note" }),
+    });
+    const cloneNote = (await cloneNoteRes.json()) as NoteSummary;
+    const origTab = new RoomClient();
+    const origWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
+    origWs.send({ type: "sync", syncState: origTab.getSyncStateForHandshake() });
+    origTab.onWelcome(
+      (await origWs.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    );
+    await sendAndAck(origWs, origTab, origTab.insert(0, "hi").opsToSend);
+    origWs.close();
+    origTab.onDisconnect();
+    origTab.insert(2, " there");
+    // Cloned tab sees original tab's Web Lock held -> loads with `dropUnsynced: true`!
+    const clonedTab = RoomClient.load(origTab.save(), { dropUnsynced: true });
+    assert.equal(clonedTab.getText(), "hi");
+    const origWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
+    origWs2.send({ type: "sync", syncState: origTab.getSyncStateForHandshake() });
+    const origOps = origTab.onWelcome(
+      (await origWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    ).opsToSend;
+    await sendAndAck(origWs2, origTab, origOps);
+    const clonedWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
+    clonedWs.send({ type: "sync", syncState: clonedTab.getSyncStateForHandshake() });
+    const clonedOps = clonedTab.onWelcome(
+      (await clonedWs.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    ).opsToSend;
+    assert.equal(clonedOps.length, 0);
+    assert.equal(origTab.getText(), "hi there");
+    assert.equal(clonedTab.getText(), "hi there");
+    origWs2.close();
+    clonedWs.close();
+
+    // 9h. Large 4,500-char live paste & 4,500-char offline edit sent in 1,000-op chunks!
+    const pasteNoteRes = await api(aliceJar, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Large Paste Note" }),
+    });
+    const pasteNote = (await pasteNoteRes.json()) as NoteSummary;
+    const pasteClient = new RoomClient();
+    const pasteWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${pasteNote.id}/ws`);
+    pasteWs.send({ type: "sync", syncState: pasteClient.getSyncStateForHandshake() });
+    pasteClient.onWelcome(
+      (await pasteWs.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    );
+    const { opsToSend: livePasteOps } = pasteClient.insert(0, "p".repeat(4500));
+    const pasteChunks = chunkOps(livePasteOps);
+    assert.equal(pasteChunks.length, 5);
+    for (const chunk of pasteChunks) {
+      await sendAndAck(pasteWs, pasteClient, chunk);
+    }
+    assert.equal(pasteClient.getText().length, 4500);
+    // Now paste another 4,500 chars OFFLINE and reconnect with chunked welcome flush!
+    pasteWs.close();
+    pasteClient.onDisconnect();
+    pasteClient.insert(4500, "q".repeat(4500));
+    const pasteWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${pasteNote.id}/ws`);
+    pasteWs2.send({ type: "sync", syncState: pasteClient.getSyncStateForHandshake() });
+    const { opsToSend: offlinePasteOps } = pasteClient.onWelcome(
+      (await pasteWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+        ServerRoomMessage,
+        { type: "welcome" }
+      >,
+    );
+    assert.equal(offlinePasteOps.length, 4500);
+    for (const chunk of chunkOps(offlinePasteOps)) {
+      await sendAndAck(pasteWs2, pasteClient, chunk);
+    }
+    const pasteServerRes = await api(aliceJar, `/api/notes/${pasteNote.id}`);
+    assert.equal(pasteServerRes.status, 200);
+    const pasteServerData = (await pasteServerRes.json()) as { text: string };
+    assert.equal(pasteServerData.text.length, 9000);
+    pasteWs2.close();
 
     // 10. Large-document scale (12,000 nodes, zero stack overflow) + deletes allowed at cap!
     const capRes = await api(aliceJar, "/api/notes", {

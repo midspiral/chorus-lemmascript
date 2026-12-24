@@ -133,6 +133,18 @@ const CHAR_TO_OP: Record<string, string> = {
   Q: "c2",
 };
 
+function assertNoDuplicateChars(text: string, label: string) {
+  const seen = new Set<string>();
+  for (const ch of text) {
+    assert.equal(
+      seen.has(ch),
+      false,
+      `Duplicated character '${ch}' detected in ${label}: ${JSON.stringify(text)}`,
+    );
+    seen.add(ch);
+  }
+}
+
 function textToOpSet(text: string): string[] {
   const ops = new Set<string>();
   for (const ch of text) {
@@ -361,8 +373,9 @@ try {
           }
 
           if (action === "duplicateBobTab") {
-            // Exact browser behavior: duplicated tab clones sessionStorage via save/load!
-            clients.bob2 = RoomClient.load(clients.bob1.save());
+            // Exact browser behavior when `bob1` is still open: Web Lock is already held
+            // by `bob1`, so `bob2` drops `bob1`'s unsynced draft (preventing text doubling!).
+            clients.bob2 = RoomClient.load(clients.bob1.save(), { dropUnsynced: true });
             return;
           }
 
@@ -447,6 +460,14 @@ try {
 
           const serverDoc = new FugueDoc(1);
           serverDoc.applyRemoteOps(serverData.ops);
+
+          // Catch any doubled text (e.g. "XX" / "ABYXYX") that set comparison would hide!
+          assertNoDuplicateChars(serverData.text, "server");
+          for (const s of SESSIONS) {
+            if (clients[s].isConnected()) {
+              assertNoDuplicateChars(clients[s].getText(), s);
+            }
+          }
 
           const serverOps = textToOpSet(serverData.text);
           const peerOps = {

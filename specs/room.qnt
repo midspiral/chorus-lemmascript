@@ -191,14 +191,15 @@ module room_protocol {
     },
   }
 
-  // 3. Duplicate tab: disconnected `bob2` loads `bob1`'s sessionStorage snapshot.
-  //    `RoomClient` NEVER persists `replicaId`, so `bob2` always starts with `replicaId = 0`!
+  // 3. Duplicate tab while `bob1` is open: `bob2` loads `bob1`'s sessionStorage snapshot,
+  //    detects via Web Locks that `bob1` still owns its unsynced draft, and drops `unsyncedOps`
+  //    (keeping only `committedOps` and starting with `replicaId = 0`, preventing text doubling!).
   action duplicateBobTab: bool = all {
     not(connected.get("bob2")),
     bobRole != "none",
     replicaId' = replicaId.set("bob2", 0),
     nextCounter' = nextCounter.set("bob2", 1),
-    peerOps' = peerOps.set("bob2", peerOps.get("bob1")),
+    peerOps' = peerOps.set("bob2", committedOps.get("bob1")),
     committedOps' = committedOps.set("bob2", committedOps.get("bob1")),
     connected' = connected,
     serverOps' = serverOps,

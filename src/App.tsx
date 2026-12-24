@@ -10,7 +10,7 @@ import {
   type Role,
   type ServerRoomMessage,
 } from "./protocol";
-import { RoomClient } from "./roomClient";
+import { chunkOps, RoomClient } from "./roomClient";
 
 const THEME_KEY = "chorus_theme_cf";
 const MOBILE_MEDIA = "(max-width: 780px)";
@@ -260,6 +260,10 @@ export function App() {
   const [inviteRole, setInviteRole] = useState<Role>("editor");
   const [shareMsg, setShareMsg] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
+  const [rejectedDraft, setRejectedDraft] = useState<{ text: string; copied: boolean } | null>(
+    null,
+  );
+  const [readyNoteId, setReadyNoteId] = useState<string | null>(null);
 
   // Active FugueDoc state
   const [docText, setDocText] = useState("");
@@ -414,31 +418,88 @@ export function App() {
     };
   }, [email]);
 
-  // ── Load local RoomClient snapshot when selected note changes ─────────────
+  // ── Load local RoomClient snapshot & claim per-tab Web Lock ───────────────
+  // If another live tab already holds the lock for `ownerTabId`, this tab is a
+  // duplicate of an open tab -> drop copied `unsyncedOps` to prevent doubling!
   useEffect(() => {
     setPeers([]);
+    setRejectedDraft(null);
     if (!email || !selectedId) {
       clientRef.current = null;
+      setReadyNoteId(null);
       syncUiFromClient();
       return;
     }
+
+    let cancelled = false;
+    let releaseLock: (() => void) | null = null;
+    const noteId = selectedId;
+
+    let rc: RoomClient;
     try {
-      const saved = sessionStorage.getItem(storageKey(selectedId));
-      if (saved) {
-        clientRef.current = RoomClient.load(saved);
-        syncUiFromClient();
-        return;
-      }
+      const saved = sessionStorage.getItem(storageKey(noteId));
+      rc = saved ? RoomClient.load(saved) : new RoomClient();
     } catch {
-      // ignore corrupt local snapshot
+      rc = new RoomClient();
     }
-    clientRef.current = new RoomClient();
+    clientRef.current = rc;
     syncUiFromClient();
-  }, [email, selectedId, storageKey, syncUiFromClient]);
+
+    const holdLock = (lockName: string) => {
+      if (typeof navigator === "undefined" || !navigator.locks) return;
+      void navigator.locks.request(lockName, { mode: "exclusive" }, () => {
+        if (cancelled) return;
+        return new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+      });
+    };
+
+    if (typeof navigator !== "undefined" && navigator.locks) {
+      const lockName = `chorus:tab:${noteId}:${rc.getOwnerTabId()}`;
+      void navigator.locks
+        .request(lockName, { mode: "exclusive", ifAvailable: true }, (lock) => {
+          if (cancelled) return;
+          if (!lock) {
+            rc.dropUnsyncedOps();
+            rc.setOwnerTabId(crypto.randomUUID());
+            persistLocalClient(noteId, rc);
+            syncUiFromClient();
+            setReadyNoteId(noteId);
+            holdLock(`chorus:tab:${noteId}:${rc.getOwnerTabId()}`);
+            return;
+          }
+          persistLocalClient(noteId, rc);
+          setReadyNoteId(noteId);
+          return new Promise<void>((resolve) => {
+            releaseLock = resolve;
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setReadyNoteId(noteId);
+        });
+    } else {
+      setReadyNoteId(noteId);
+    }
+
+    return () => {
+      cancelled = true;
+      releaseLock?.();
+      releaseLock = null;
+    };
+  }, [email, persistLocalClient, selectedId, storageKey, syncUiFromClient]);
+
+  const sendOpsChunked = useCallback((ws: WebSocket, ops: FugueOp[]) => {
+    if (ops.length === 0 || ws.readyState !== WebSocket.OPEN) return;
+    for (const chunk of chunkOps(ops)) {
+      const out: ClientRoomMessage = { type: "ops", ops: chunk };
+      ws.send(JSON.stringify(out));
+    }
+  }, []);
 
   // ── Live NoteRoom WebSocket + Dotted Version Vector Delta Sync ────────────
   useEffect(() => {
-    if (!email || !selectedId || !online) {
+    if (!email || !selectedId || readyNoteId !== selectedId || !online) {
       clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
       roomWsRef.current = null;
@@ -487,8 +548,7 @@ export function App() {
             return res.remapAnchor;
           });
           if (opsToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
-            const out: ClientRoomMessage = { type: "ops", ops: opsToSend };
-            ws.send(JSON.stringify(out));
+            sendOpsChunked(ws, opsToSend);
           }
           setPeers(msg.peers);
           setNotes((prev) =>
@@ -541,7 +601,12 @@ export function App() {
           setNotice({ kind: "denied", text: msg.reason });
           const rc = clientRef.current;
           if (rc) {
+            const hadUnsynced = rc.hasUnsyncedOps();
+            const textBeforeRollback = rc.getText();
             rc.onRejected(msg);
+            if (hadUnsynced && textBeforeRollback && textBeforeRollback !== rc.getText()) {
+              setRejectedDraft({ text: textBeforeRollback, copied: false });
+            }
             if (msg.myRole === null) {
               try {
                 sessionStorage.removeItem(storageKey(noteId));
@@ -594,8 +659,10 @@ export function App() {
     email,
     online,
     persistLocalClient,
+    readyNoteId,
     runWithAnchoredCaret,
     selectedId,
+    sendOpsChunked,
     storageKey,
     syncUiFromClient,
   ]);
@@ -618,8 +685,7 @@ export function App() {
     syncUiFromClient();
     const ws = roomWsRef.current;
     if (online && opsToSend.length > 0 && ws && ws.readyState === WebSocket.OPEN) {
-      const msg: ClientRoomMessage = { type: "ops", ops: opsToSend };
-      ws.send(JSON.stringify(msg));
+      sendOpsChunked(ws, opsToSend);
     }
   };
 
@@ -1009,6 +1075,30 @@ export function App() {
                 <button className="ghost-text-btn" onClick={() => setNotice(null)}>
                   ×
                 </button>
+              </div>
+            )}
+
+            {rejectedDraft && (
+              <div className="inline-banner denied">
+                <span>Your unsaved draft was preserved locally before rollback.</span>
+                <div className="header-group">
+                  <button
+                    className="ghost-text-btn"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(rejectedDraft.text);
+                        setRejectedDraft((prev) => (prev ? { ...prev, copied: true } : null));
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                  >
+                    {rejectedDraft.copied ? "Copied!" : "Copy unsaved text"}
+                  </button>
+                  <button className="ghost-text-btn" onClick={() => setRejectedDraft(null)}>
+                    Dismiss
+                  </button>
+                </div>
               </div>
             )}
 

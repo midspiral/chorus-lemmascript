@@ -24,10 +24,12 @@ export interface Env extends StytchConfig, ResendConfig {
 
 const MAX_BYTES = 512_000;
 const MAX_OPS_PER_MSG = 4_000;
-// Leaves comfortable headroom under Cloudflare SQLite DO's 2 MiB per-key storage limit
+// Leaves comfortable headroom under Cloudflare SQLite DO's 8 MB per-key storage limit
+// (~2.8–4.1 MB for a full 12,000-node note even with non-Latin-1 characters & tombstones)
 const MAX_DOC_NODES = 12_000;
 const OTP_TTL_SECONDS = 10 * 60;
 const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_FAILED_PER_EMAIL = 10; // across ALL challenges for an email / 10 min
 const OTP_RATE_LIMIT_PAIR_MAX = 5; // per (ip, email) / 10 min
 const OTP_RATE_LIMIT_EMAIL_MAX = 15; // per email across all IPs / 10 min
 const OTP_RATE_LIMIT_IP_MAX = 20; // per IP across all emails / 10 min
@@ -345,20 +347,24 @@ export class UserIndex extends DurableObject<Env> {
   private notes: Record<string, NoteSummary> = {};
   private otpChallenges: Record<string, OtpChallenge> = {};
   private otpSendsByIp: Record<string, number[]> = {};
+  private otpFailedAttempts: number[] = [];
   private ipRateHits: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const [savedNotes, savedChallenges, savedSendsByIp, savedIpHits] = await Promise.all([
-        ctx.storage.get<Record<string, NoteSummary>>("notes"),
-        ctx.storage.get<Record<string, OtpChallenge>>("otpChallenges"),
-        ctx.storage.get<Record<string, number[]>>("otpSendsByIp"),
-        ctx.storage.get<number[]>("ipRateHits"),
-      ]);
+      const [savedNotes, savedChallenges, savedSendsByIp, savedFailed, savedIpHits] =
+        await Promise.all([
+          ctx.storage.get<Record<string, NoteSummary>>("notes"),
+          ctx.storage.get<Record<string, OtpChallenge>>("otpChallenges"),
+          ctx.storage.get<Record<string, number[]>>("otpSendsByIp"),
+          ctx.storage.get<number[]>("otpFailedAttempts"),
+          ctx.storage.get<number[]>("ipRateHits"),
+        ]);
       if (savedNotes) this.notes = savedNotes;
       if (savedChallenges) this.otpChallenges = savedChallenges;
       if (savedSendsByIp) this.otpSendsByIp = savedSendsByIp;
+      if (savedFailed) this.otpFailedAttempts = savedFailed;
       if (savedIpHits) this.ipRateHits = savedIpHits;
     });
   }
@@ -372,6 +378,9 @@ export class UserIndex extends DurableObject<Env> {
       if (fresh.length === 0) delete this.otpSendsByIp[ipKey];
       else this.otpSendsByIp[ipKey] = fresh;
     }
+    this.otpFailedAttempts = this.otpFailedAttempts.filter(
+      (ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS,
+    );
     this.ipRateHits = this.ipRateHits.filter((ts) => now - ts < OTP_RATE_LIMIT_WINDOW_MS);
   }
 
@@ -520,6 +529,20 @@ export class UserIndex extends DurableObject<Env> {
         const now = Date.now();
         this.pruneExpiredOtp(now);
 
+        if (this.otpFailedAttempts.length >= OTP_MAX_FAILED_PER_EMAIL) {
+          this.otpChallenges = {};
+          await this.ctx.storage.put({
+            otpChallenges: this.otpChallenges,
+            otpFailedAttempts: this.otpFailedAttempts,
+          });
+          return json(
+            {
+              error: "Too many failed verification attempts for this email. Please wait a few minutes.",
+            },
+            429,
+          );
+        }
+
         const ch = this.otpChallenges[body.challengeId];
         if (!ch || ch.email !== body.email || ch.expiresAt <= now) {
           await this.ctx.storage.put("otpChallenges", this.otpChallenges);
@@ -549,16 +572,25 @@ export class UserIndex extends DurableObject<Env> {
         }
 
         if (!valid) {
-          const exhausted = ch.attempts >= OTP_MAX_ATTEMPTS;
-          if (exhausted) {
+          this.otpFailedAttempts.push(now);
+          const emailLocked = this.otpFailedAttempts.length >= OTP_MAX_FAILED_PER_EMAIL;
+          const exhausted = emailLocked || ch.attempts >= OTP_MAX_ATTEMPTS;
+          if (emailLocked) {
+            this.otpChallenges = {};
+          } else if (exhausted) {
             delete this.otpChallenges[body.challengeId];
           }
-          await this.ctx.storage.put("otpChallenges", this.otpChallenges);
+          await this.ctx.storage.put({
+            otpChallenges: this.otpChallenges,
+            otpFailedAttempts: this.otpFailedAttempts,
+          });
           return json(
             {
-              error: exhausted
-                ? "Too many failed attempts. Please request a new code."
-                : "Invalid verification code.",
+              error: emailLocked
+                ? "Too many failed verification attempts for this email. Please wait a few minutes."
+                : exhausted
+                  ? "Too many failed attempts. Please request a new code."
+                  : "Invalid verification code.",
             },
             exhausted ? 429 : 401,
           );

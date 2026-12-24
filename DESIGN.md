@@ -59,6 +59,15 @@ zero mock servers or unused build-time proofs:
 
 - **Note size cap (`12,000` CRDT nodes):** `NoteRoom` caps new inserts at 12,000
   CRDT nodes (including tombstones; deletes remain allowed) to keep single-key
-  snapshots comfortably under Cloudflare SQLite Durable Objects' 2 MiB value limit.
-- **Offline persistence:** Unsynced offline edits persist across page reloads
-  within the same browser tab (`sessionStorage`), without persisting `replicaId`.
+  snapshots (~2.8–4.1 MB even with non-Latin-1 characters and full tombstones)
+  comfortably under Cloudflare SQLite Durable Objects' 8 MB per-key storage limit.
+  Client sync automatically splits large pastes and offline batches into 1,000-op
+  messages, and preserves rejected unsaved drafts for one-click copy.
+- **Offline persistence & cloned tabs:** Unsynced offline edits persist across
+  same-tab reloads in `sessionStorage` without persisting `replicaId`; live
+  duplicated tabs coordinate via Web Locks (`navigator.locks`) so a clone drops
+  the original tab's unsynced draft instead of doubling it.
+- **Sign-in brute-force bounds:** Server-side salted, single-use OTP challenges
+  cap guesses at 5 per challenge and **10 total failed attempts per email across
+  all challenges per 10 minutes**, alongside pre-send per-IP and per-`(IP, email)`
+  rate limits.

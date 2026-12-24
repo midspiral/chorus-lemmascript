@@ -7,17 +7,18 @@
  *     from `NoteRoom`, structurally preserving Fugue's `PairwiseCompatible`.
  *   - Tracks `committedOps` (server-acknowledged) separately from `unsyncedOps`
  *     (every locally authored op, including in-flight ops sent while connected).
+ *   - Persists an `ownerTabId` so live duplicate tabs using Web Locks can drop
+ *     the original tab's unsynced copy without losing drafts on same-tab reload.
  *   - On `welcome`, remaps any unacknowledged `unsyncedOps` directly at the CRDT
- *     op level (remapping IDs, parents, and delete targets onto `msg.replicaId`
- *     without index shifting, so offline deletes never hit remote insertions).
- *   - Remaps active `CursorAnchor`s through the same ID map so carets never jump
- *     even when typing before `welcome`.
- *   - On `rejected`, rebuilds strictly from `fullOps` and clears `assignedReplicaId`
- *     so the client reconnects with a fresh replica ID (never reusing counters).
+ *     op level (remapping IDs, parents, delete targets, active `CursorAnchor`s,
+ *     and local undo/redo history onto `msg.replicaId` without index shifting).
+ *   - On `rejected`, rebuilds strictly from `fullOps`, clears `assignedReplicaId`,
+ *     and disconnects so the client reconnects with a fresh replica ID.
  */
 
 import {
   applyTextDiff,
+  binaryFindNode,
   FugueDoc,
   type CursorAnchor,
   type FugueId,
@@ -28,10 +29,40 @@ import { fugueOpKey, type Role, type ServerRoomMessage } from "./protocol";
 
 const PROVISIONAL_REPLICA_ID = 999_999_999;
 
+export const OPS_CHUNK_SIZE = 1_000;
+
+export function chunkOps(ops: FugueOp[], chunkSize = OPS_CHUNK_SIZE): FugueOp[][] {
+  if (ops.length === 0) return [];
+  const size = Math.max(1, chunkSize);
+  const chunks: FugueOp[][] = [];
+  for (let i = 0; i < ops.length; i += size) {
+    chunks.push(ops.slice(i, i + size));
+  }
+  return chunks;
+}
+
 interface SerializedRoomClient {
   version: 3;
+  ownerTabId?: string;
   committedOps: FugueOp[];
   unsyncedOps: FugueOp[];
+}
+
+interface UndoUnit {
+  id: FugueId;
+  value: string;
+}
+
+interface RoomUndoEntry {
+  deleted: UndoUnit[];
+  inserted: UndoUnit[];
+  anchor: CursorAnchor;
+}
+
+function makeTabId(): string {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function idKey(id: FugueId): string {
@@ -47,16 +78,30 @@ function opKnownByServer(op: FugueOp, serverState: SyncState): boolean {
   return serverState.deleted.includes(idKey(op.target));
 }
 
+function remapUndoEntries(entries: RoomUndoEntry[], idMap: Map<string, FugueId>): RoomUndoEntry[] {
+  if (entries.length === 0 || idMap.size === 0) return entries;
+  const remapId = (id: FugueId): FugueId => idMap.get(idKey(id)) ?? id;
+  return entries.map((e) => ({
+    deleted: e.deleted.map((u) => ({ id: remapId(u.id), value: u.value })),
+    inserted: e.inserted.map((u) => ({ id: remapId(u.id), value: u.value })),
+    anchor: { id: remapId(e.anchor.id), bias: e.anchor.bias },
+  }));
+}
+
 export class RoomClient {
   private doc: FugueDoc;
   private committedDoc: FugueDoc;
+  private ownerTabId: string;
   private assignedReplicaId: number | null = null;
   private unsyncedOps: FugueOp[] = [];
+  private undoStack: RoomUndoEntry[] = [];
+  private redoStack: RoomUndoEntry[] = [];
   private connected = false;
   private rejected = false;
   private lastRejectReason: string | null = null;
 
-  constructor(committedOps: FugueOp[] = [], unsyncedOps: FugueOp[] = []) {
+  constructor(committedOps: FugueOp[] = [], unsyncedOps: FugueOp[] = [], ownerTabId?: string) {
+    this.ownerTabId = ownerTabId || makeTabId();
     this.committedDoc = new FugueDoc(1);
     if (committedOps.length > 0) {
       this.committedDoc.applyRemoteOps(committedOps);
@@ -66,7 +111,6 @@ export class RoomClient {
       this.doc.applyRemoteOps(committedOps);
     }
     if (unsyncedOps.length > 0) {
-      // Ensure provisional local counter stays strictly above any restored unsynced provisional ops
       this.doc.applyRemoteOps(unsyncedOps);
       this.unsyncedOps = unsyncedOps.slice();
     }
@@ -80,8 +124,36 @@ export class RoomClient {
     return this.doc.toString();
   }
 
+  getOwnerTabId(): string {
+    return this.ownerTabId;
+  }
+
+  setOwnerTabId(id: string) {
+    this.ownerTabId = id;
+  }
+
   getAssignedReplicaId(): number | null {
     return this.assignedReplicaId;
+  }
+
+  hasUnsyncedOps(): boolean {
+    return this.unsyncedOps.length > 0;
+  }
+
+  /**
+   * Drop restored unacknowledged ops (used when a live duplicate tab detects via
+   * Web Locks that the original tab still owns those unsynced ops).
+   */
+  dropUnsyncedOps() {
+    if (this.unsyncedOps.length === 0) return;
+    this.unsyncedOps = [];
+    this.undoStack = [];
+    this.redoStack = [];
+    const committedLog = this.committedDoc.getOpLog();
+    this.doc = new FugueDoc(this.assignedReplicaId ?? PROVISIONAL_REPLICA_ID);
+    if (committedLog.length > 0) {
+      this.doc.applyRemoteOps(committedLog);
+    }
   }
 
   isConnected(): boolean {
@@ -97,11 +169,11 @@ export class RoomClient {
   }
 
   canUndo(): boolean {
-    return this.doc.canUndo();
+    return this.undoStack.length > 0;
   }
 
   canRedo(): boolean {
-    return this.doc.canRedo();
+    return this.redoStack.length > 0;
   }
 
   createAnchor(index: number, bias: "left" | "right" = "right"): CursorAnchor {
@@ -140,19 +212,52 @@ export class RoomClient {
     return { opsToSend: [] };
   }
 
+  private pushUndoForOps(ops: FugueOp[]) {
+    if (ops.length === 0) return;
+    const deleted: UndoUnit[] = [];
+    const inserted: UndoUnit[] = [];
+    let tree: ReturnType<FugueDoc["getTree"]> | null = null;
+
+    for (const op of ops) {
+      if (op.tag === "delete") {
+        if (!tree) tree = this.doc.getTree();
+        const idx = binaryFindNode(tree, op.target);
+        if (idx >= 0) {
+          deleted.push({ id: op.target, value: tree[idx].value });
+        }
+      } else {
+        inserted.push({ id: op.id, value: op.value });
+      }
+    }
+
+    if (deleted.length === 0 && inserted.length === 0) return;
+    const anchorId = deleted.length > 0 ? deleted[0].id : inserted[0].id;
+    this.undoStack.push({
+      deleted,
+      inserted,
+      anchor: { id: anchorId, bias: "left" },
+    });
+    this.redoStack = [];
+  }
+
   insert(index: number, text: string): { opsToSend: FugueOp[] } {
     if (text.length === 0) return { opsToSend: [] };
     const clamped = Math.max(0, Math.min(index, this.doc.length));
-    return this.recordLocalOps(this.doc.insert(clamped, text));
+    const ops = this.doc.insert(clamped, text, false);
+    this.pushUndoForOps(ops);
+    return this.recordLocalOps(ops);
   }
 
   delete(index: number, count: number): { opsToSend: FugueOp[] } {
     if (count <= 0) return { opsToSend: [] };
-    return this.recordLocalOps(this.doc.delete(index, count));
+    const ops = this.doc.delete(index, count, false);
+    this.pushUndoForOps(ops);
+    return this.recordLocalOps(ops);
   }
 
   applyLocalText(nextText: string): { opsToSend: FugueOp[] } {
     const ops = applyTextDiff(this.doc, nextText);
+    this.pushUndoForOps(ops);
     return this.recordLocalOps(ops);
   }
 
@@ -193,14 +298,99 @@ export class RoomClient {
     return bestAnchor;
   }
 
+  private applyUndoEntry(
+    entry: RoomUndoEntry,
+    restFrom: RoomUndoEntry[],
+    otherStack: RoomUndoEntry[],
+  ): {
+    ops: FugueOp[];
+    inverse: RoomUndoEntry;
+    nextFrom: RoomUndoEntry[];
+    nextOther: RoomUndoEntry[];
+  } {
+    const ops: FugueOp[] = [];
+    const newlyDeleted: UndoUnit[] = [];
+    const newlyInserted: UndoUnit[] = [];
+
+    // 1. Delete previously inserted nodes (still alive or idempotently tombstoned)
+    if (entry.inserted.length > 0) {
+      const tree = this.doc.getTree();
+      const delOps: FugueOp[] = [];
+      for (const u of entry.inserted) {
+        if (binaryFindNode(tree, u.id) >= 0) {
+          delOps.push({ tag: "delete", target: u.id });
+          newlyDeleted.push(u);
+        }
+      }
+      if (delOps.length > 0) {
+        this.doc.applyRemoteOps(delOps);
+        ops.push(...delOps);
+      }
+    }
+
+    // 2. Re-insert previously deleted values at the resolved anchor with fresh IDs
+    const idMap = new Map<string, FugueId>();
+    if (entry.deleted.length > 0) {
+      const pos = this.doc.resolveAnchor(entry.anchor);
+      const insOps = this.doc.insert(
+        pos,
+        entry.deleted.map((u) => u.value).join(""),
+        false,
+      );
+      ops.push(...insOps);
+      let idx = 0;
+      for (const op of insOps) {
+        if (op.tag === "insert") {
+          newlyInserted.push({ id: op.id, value: op.value });
+          if (idx < entry.deleted.length) {
+            idMap.set(idKey(entry.deleted[idx].id), op.id);
+          }
+          idx += 1;
+        }
+      }
+    }
+
+    const remappedAnchorId = idMap.get(idKey(entry.anchor.id)) ?? entry.anchor.id;
+    const inverse: RoomUndoEntry = {
+      deleted: newlyDeleted,
+      inserted: newlyInserted,
+      anchor: { id: remappedAnchorId, bias: entry.anchor.bias },
+    };
+
+    return {
+      ops,
+      inverse,
+      nextFrom: remapUndoEntries(restFrom, idMap),
+      nextOther: remapUndoEntries(otherStack, idMap),
+    };
+  }
+
   undo(): { opsToSend: FugueOp[]; caretAnchor: CursorAnchor | null } {
-    const ops = this.doc.undo();
+    if (this.undoStack.length === 0) return { opsToSend: [], caretAnchor: null };
+    const entry = this.undoStack[this.undoStack.length - 1];
+    const restUndo = this.undoStack.slice(0, -1);
+    const { ops, inverse, nextFrom, nextOther } = this.applyUndoEntry(
+      entry,
+      restUndo,
+      this.redoStack,
+    );
+    this.undoStack = nextFrom;
+    this.redoStack = [...nextOther, inverse];
     const { opsToSend } = this.recordLocalOps(ops);
     return { opsToSend, caretAnchor: this.anchorAfterLocalOps(ops) };
   }
 
   redo(): { opsToSend: FugueOp[]; caretAnchor: CursorAnchor | null } {
-    const ops = this.doc.redo();
+    if (this.redoStack.length === 0) return { opsToSend: [], caretAnchor: null };
+    const entry = this.redoStack[this.redoStack.length - 1];
+    const restRedo = this.redoStack.slice(0, -1);
+    const { ops, inverse, nextFrom, nextOther } = this.applyUndoEntry(
+      entry,
+      restRedo,
+      this.undoStack,
+    );
+    this.redoStack = nextFrom;
+    this.undoStack = [...nextOther, inverse];
     const { opsToSend } = this.recordLocalOps(ops);
     return { opsToSend, caretAnchor: this.anchorAfterLocalOps(ops) };
   }
@@ -232,9 +422,8 @@ export class RoomClient {
    *      so any non-provisional ID in `unsyncedOps` is guaranteed to be that exact
    *      original op (preventing reload-before-ack and legacy-snapshot duplication).
    *   2. Apply `msg.delta` to `committedDoc`.
-   *   3. Remap every remaining unsynced local op (IDs, parents, and delete targets)
-   *      onto the fresh server-assigned `msg.replicaId`.
-   *   4. Return `opsToSend` + `remapAnchor` so active cursors stay pinned.
+   *   3. Remap every remaining unsynced local op (IDs, parents, delete targets),
+   *      active `CursorAnchor`s, AND local undo/redo stacks onto `msg.replicaId`.
    */
   onWelcome(
     msg: Extract<ServerRoomMessage, { type: "welcome" }>,
@@ -299,6 +488,8 @@ export class RoomClient {
     this.doc = fresh;
     this.assignedReplicaId = msg.replicaId;
     this.unsyncedOps = remapped;
+    this.undoStack = remapUndoEntries(this.undoStack, idMap);
+    this.redoStack = remapUndoEntries(this.redoStack, idMap);
     this.connected = true;
     this.rejected = false;
     this.lastRejectReason = null;
@@ -325,6 +516,8 @@ export class RoomClient {
     this.rejected = true;
     this.lastRejectReason = msg.reason;
     this.unsyncedOps = [];
+    this.undoStack = [];
+    this.redoStack = [];
     this.assignedReplicaId = null;
     this.connected = false;
 
@@ -341,34 +534,39 @@ export class RoomClient {
   }
 
   /**
-   * Persist ONLY committed + unsynced ops — NEVER `assignedReplicaId`, so
-   * duplicated tabs copying `sessionStorage` never reuse a replica ID.
+   * Persist ONLY committed + unsynced ops + ownerTabId — NEVER `assignedReplicaId`,
+   * so duplicated tabs copying `sessionStorage` never reuse a replica ID.
    */
   save(): string {
     const payload: SerializedRoomClient = {
       version: 3,
+      ownerTabId: this.ownerTabId,
       committedOps: this.committedDoc.getOpLog(),
       unsyncedOps: this.unsyncedOps,
     };
     return JSON.stringify(payload);
   }
 
-  static load(raw: string): RoomClient {
+  static load(raw: string, options: { dropUnsynced?: boolean } = {}): RoomClient {
     const parsed = JSON.parse(raw) as Partial<SerializedRoomClient>;
     if (
       parsed.version === 3 &&
       Array.isArray(parsed.committedOps) &&
       Array.isArray(parsed.unsyncedOps)
     ) {
-      return new RoomClient(parsed.committedOps, parsed.unsyncedOps);
+      return new RoomClient(
+        parsed.committedOps,
+        options.dropUnsynced ? [] : parsed.unsyncedOps,
+        options.dropUnsynced ? undefined : parsed.ownerTabId,
+      );
     }
-    // Legacy v1/v2 fallback: load committed ops safely without restoring any replicaId
+    // Legacy v1/v2 fallback: load ops safely without restoring any replicaId
     const legacy = FugueDoc.load(
       typeof (parsed as { docJson?: unknown }).docJson === "string"
         ? (parsed as { docJson: string }).docJson
         : raw,
       PROVISIONAL_REPLICA_ID,
     );
-    return new RoomClient([], legacy.getOpLog());
+    return new RoomClient([], options.dropUnsynced ? [] : legacy.getOpLog());
   }
 }
