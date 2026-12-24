@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { CursorAnchor, FugueOp } from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
@@ -337,7 +338,15 @@ export function App() {
       }
 
       persistLocalClient(noteId, rc);
-      syncUiFromClient();
+      if (nextText !== prevText) {
+        // Flush DOM textarea + useLayoutEffect caret restore synchronously so a
+        // concurrent local keystroke cannot diff stale textarea text against the new doc.
+        flushSync(() => {
+          syncUiFromClient();
+        });
+      } else {
+        syncUiFromClient();
+      }
     },
     [persistLocalClient, syncUiFromClient],
   );
