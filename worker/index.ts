@@ -237,32 +237,67 @@ function parseRole(raw: unknown): Role | null {
   return raw === "owner" || raw === "editor" || raw === "viewer" ? raw : null;
 }
 
+function isNonNegSafeInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isNonNegIntKey(k: string): boolean {
+  if (k.length === 0) return false;
+  const n = Number(k);
+  return Number.isSafeInteger(n) && n >= 0 && String(n) === k;
+}
+
+function isDotKey(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const colon = raw.indexOf(":");
+  if (colon <= 0 || colon !== raw.lastIndexOf(":")) return false;
+  const left = raw.slice(0, colon);
+  const right = raw.slice(colon + 1);
+  if (!isNonNegIntKey(left) || !isNonNegIntKey(right)) return false;
+  return Number(left) >= 1 && Number(right) >= 1;
+}
+
 function isValidFugueId(x: unknown): x is { replica: number; counter: number } {
-  if (!x || typeof x !== "object") return false;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
   const o = x as Record<string, unknown>;
-  return (
-    typeof o.replica === "number" &&
-    Number.isInteger(o.replica) &&
-    o.replica >= 0 &&
-    typeof o.counter === "number" &&
-    Number.isInteger(o.counter) &&
-    o.counter >= 0
-  );
+  return isNonNegSafeInt(o.replica) && isNonNegSafeInt(o.counter);
+}
+
+function isValidParentId(x: unknown): x is { replica: number; counter: number } {
+  if (!isValidFugueId(x)) return false;
+  return (x.replica === 0 && x.counter === 0) || (x.replica > 0 && x.counter > 0);
+}
+
+function isSingleCodePoint(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value.length === 1) return true;
+  if (value.length === 2) {
+    const hi = value.charCodeAt(0);
+    const lo = value.charCodeAt(1);
+    return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff;
+  }
+  return false;
 }
 
 function isValidFugueOp(x: unknown): x is FugueOp {
-  if (!x || typeof x !== "object") return false;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
   const o = x as Record<string, unknown>;
   if (o.tag === "insert") {
-    return (
-      isValidFugueId(o.id) &&
-      o.id.replica > 0 &&
-      o.id.counter > 0 &&
-      isValidFugueId(o.parent) &&
-      (o.side === "left" || o.side === "right") &&
-      typeof o.value === "string" &&
-      Array.from(o.value).length === 1
-    );
+    if (
+      !isValidFugueId(o.id) ||
+      o.id.replica <= 0 ||
+      o.id.counter <= 0 ||
+      !isValidParentId(o.parent) ||
+      (o.side !== "left" && o.side !== "right") ||
+      !isSingleCodePoint(o.value)
+    ) {
+      return false;
+    }
+    // Enforce NoLeftChildrenOfRoot (matches fugue-lemmascript's verified isValidTree / canApplyOpFast)
+    if (o.parent.replica === 0 && o.parent.counter === 0 && o.side === "left") {
+      return false;
+    }
+    return true;
   }
   if (o.tag === "delete") {
     return isValidFugueId(o.target) && o.target.replica > 0 && o.target.counter > 0;
@@ -271,14 +306,20 @@ function isValidFugueOp(x: unknown): x is FugueOp {
 }
 
 function isValidSyncState(x: unknown): x is SyncState {
-  if (!x || typeof x !== "object") return false;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
   const o = x as Record<string, unknown>;
-  return (
-    Boolean(o.vv) &&
-    typeof o.vv === "object" &&
-    Array.isArray(o.dots) &&
-    Array.isArray(o.deleted)
-  );
+  if (!o.vv || typeof o.vv !== "object" || Array.isArray(o.vv)) return false;
+  if (!Array.isArray(o.dots) || !Array.isArray(o.deleted)) return false;
+  for (const [k, v] of Object.entries(o.vv as Record<string, unknown>)) {
+    if (!isNonNegIntKey(k) || !isNonNegSafeInt(v)) return false;
+  }
+  for (const d of o.dots) {
+    if (!isDotKey(d)) return false;
+  }
+  for (const d of o.deleted) {
+    if (!isDotKey(d)) return false;
+  }
+  return true;
 }
 
 function isValidAnchor(x: unknown): x is CursorAnchor {
@@ -638,9 +679,16 @@ export class NoteRoom extends DurableObject<Env> {
     }
   }
 
-  private currentPeers(): PresencePeer[] {
+  private activeSockets(exclude?: WebSocket): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      if (ws === exclude) return false;
+      return ws.readyState !== WebSocket.CLOSING && ws.readyState !== WebSocket.CLOSED;
+    });
+  }
+
+  private currentPeers(exclude?: WebSocket): PresencePeer[] {
     const peers: PresencePeer[] = [];
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const ws of this.activeSockets(exclude)) {
       const att = this.getAttachment(ws);
       if (att && this.meta && this.meta.members[att.email]) {
         peers.push({
@@ -666,9 +714,10 @@ export class NoteRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcastPresence() {
-    const msg: ServerRoomMessage = { type: "presence", peers: this.currentPeers() };
-    for (const ws of this.ctx.getWebSockets()) {
+  private broadcastPresence(exclude?: WebSocket) {
+    const sockets = this.activeSockets(exclude);
+    const msg: ServerRoomMessage = { type: "presence", peers: this.currentPeers(exclude) };
+    for (const ws of sockets) {
       this.sendWs(ws, msg);
     }
   }
@@ -960,7 +1009,7 @@ export class NoteRoom extends DurableObject<Env> {
     } catch {
       // ignore
     }
-    this.broadcastPresence();
+    this.broadcastPresence(ws);
   }
 
   webSocketError(ws: WebSocket) {
@@ -969,7 +1018,7 @@ export class NoteRoom extends DurableObject<Env> {
     } catch {
       // ignore
     }
-    this.broadcastPresence();
+    this.broadcastPresence(ws);
   }
 
   async fetch(request: Request): Promise<Response> {

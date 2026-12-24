@@ -632,6 +632,87 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     const emojiEndAnchor = aliceClient.createAnchor(aliceClient.utf16ToOffset(utf16End), "right");
     assert.equal(aliceClient.offsetToUtf16(aliceClient.resolveAnchor(emojiEndAnchor)), utf16End);
 
+    // 9c. Server rejects left-of-root insert in multi-op batch & ignores malformed syncState
+    const badBatchWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${note.id}/ws`);
+    badBatchWs.send({
+      type: "sync",
+      syncState: { vv: { bad: 1 }, dots: ["not-a-dot"], deleted: [] },
+    });
+    const probeClient = new RoomClient();
+    badBatchWs.send({ type: "sync", syncState: probeClient.getSyncStateForHandshake() });
+    const badBatchWelcome = (await badBatchWs.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    probeClient.onWelcome(badBatchWelcome);
+    const repId = badBatchWelcome.replicaId;
+    badBatchWs.send({
+      type: "ops",
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: repId, counter: 1 },
+          parent: { replica: 0, counter: 0 },
+          side: "left",
+          value: "x",
+        },
+        {
+          tag: "insert",
+          id: { replica: repId, counter: 2 },
+          parent: { replica: repId, counter: 1 },
+          side: "right",
+          value: "y",
+        },
+      ],
+    });
+    const badBatchRej = (await badBatchWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    assert.equal(badBatchRej.reason, "Invalid CRDT operation.");
+    badBatchWs.close();
+
+    // 9d. Closing a socket immediately excludes the departing peer from broadcasted presence
+    const presAfterClose = (await aliceWs.nextWhere(
+      (m) => m.type === "presence" && !m.peers.some((p) => p.replicaId === repId),
+    )) as Extract<ServerRoomMessage, { type: "presence" }>;
+    assert.equal(
+      presAfterClose.peers.some((p) => p.replicaId === repId),
+      false,
+      "Closed peer must be excluded immediately from presence broadcast",
+    );
+
+    // 9e. Local undo/redo returns exact UTF-16 caretAnchor (ASCII mid-string + emoji)
+    const caretClient = new RoomClient();
+    caretClient.applyLocalText("hello world");
+    caretClient.applyLocalText("hello! world");
+    const undoMid = caretClient.undo();
+    assert.equal(caretClient.getText(), "hello world");
+    assert.ok(undoMid.caretAnchor);
+    assert.equal(caretClient.offsetToUtf16(caretClient.resolveAnchor(undoMid.caretAnchor)), 5);
+    const redoMid = caretClient.redo();
+    assert.equal(caretClient.getText(), "hello! world");
+    assert.ok(redoMid.caretAnchor);
+    assert.equal(caretClient.offsetToUtf16(caretClient.resolveAnchor(redoMid.caretAnchor)), 6);
+
+    const emojiCaretClient = new RoomClient();
+    emojiCaretClient.applyLocalText("abc");
+    emojiCaretClient.applyLocalText("😀abc");
+    const emojiUndo = emojiCaretClient.undo();
+    assert.equal(emojiCaretClient.getText(), "abc");
+    assert.ok(emojiUndo.caretAnchor);
+    assert.equal(
+      emojiCaretClient.offsetToUtf16(emojiCaretClient.resolveAnchor(emojiUndo.caretAnchor)),
+      0,
+    );
+    const emojiRedo = emojiCaretClient.redo();
+    assert.equal(emojiCaretClient.getText(), "😀abc");
+    assert.ok(emojiRedo.caretAnchor);
+    assert.equal(
+      emojiCaretClient.offsetToUtf16(emojiCaretClient.resolveAnchor(emojiRedo.caretAnchor)),
+      2,
+    );
+
     // 10. Large-document scale (12,000 nodes, zero stack overflow) + deletes allowed at cap!
     const capRes = await api(aliceJar, "/api/notes", {
       method: "POST",

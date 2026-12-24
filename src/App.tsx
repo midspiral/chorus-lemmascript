@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { FugueOp } from "fugue-lemmascript";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { CursorAnchor, FugueOp } from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
   isValidEmail,
@@ -270,6 +270,7 @@ export function App() {
   const clientRef = useRef<RoomClient | null>(null);
   const roomWsRef = useRef<WebSocket | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null);
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
 
@@ -300,14 +301,17 @@ export function App() {
   /**
    * Apply a remote RoomClient update while preserving the user's textarea caret via
    * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
+   * Restores synchronously in `useLayoutEffect([docText])` only when visible text
+   * actually changed, avoiding `requestAnimationFrame` races and stale anchors.
    */
   const runWithAnchoredCaret = useCallback(
     (
       noteId: string,
-      mutate: (rc: RoomClient) => ((a: ReturnType<RoomClient["createAnchor"]>) => ReturnType<RoomClient["createAnchor"]>) | void,
+      mutate: (rc: RoomClient) => ((a: CursorAnchor) => CursorAnchor) | void,
     ) => {
       const rc = clientRef.current;
       if (!rc) return;
+      const prevText = rc.getText();
       const el = textareaRef.current;
       const focused = el && document.activeElement === el;
       const startAnchor = focused
@@ -318,25 +322,33 @@ export function App() {
         : null;
 
       const remap = mutate(rc);
+      const nextText = rc.getText();
+      if (focused && startAnchor && endAnchor && nextText !== prevText) {
+        pendingSelectionRef.current = {
+          start: remap ? remap(startAnchor) : startAnchor,
+          end: remap ? remap(endAnchor) : endAnchor,
+        };
+      } else {
+        pendingSelectionRef.current = null;
+      }
+
       persistLocalClient(noteId, rc);
       syncUiFromClient();
-
-      if (focused && startAnchor && endAnchor) {
-        const nextStart = rc.offsetToUtf16(
-          rc.resolveAnchor(remap ? remap(startAnchor) : startAnchor),
-        );
-        const nextEnd = rc.offsetToUtf16(
-          rc.resolveAnchor(remap ? remap(endAnchor) : endAnchor),
-        );
-        requestAnimationFrame(() => {
-          if (textareaRef.current && document.activeElement === textareaRef.current) {
-            textareaRef.current.setSelectionRange(nextStart, nextEnd);
-          }
-        });
-      }
     },
     [persistLocalClient, syncUiFromClient],
   );
+
+  // Restore anchored caret/selection synchronously right after React commits docText updates
+  useLayoutEffect(() => {
+    const pending = pendingSelectionRef.current;
+    const el = textareaRef.current;
+    const rc = clientRef.current;
+    if (!pending || !el || !rc || document.activeElement !== el) return;
+    pendingSelectionRef.current = null;
+    const nextStart = rc.offsetToUtf16(rc.resolveAnchor(pending.start));
+    const nextEnd = rc.offsetToUtf16(rc.resolveAnchor(pending.end));
+    el.setSelectionRange(nextStart, Math.max(nextStart, nextEnd));
+  }, [docText]);
 
   // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
   useEffect(() => {
@@ -609,6 +621,22 @@ export function App() {
       const msg: ClientRoomMessage = { type: "ops", ops: opsToSend };
       ws.send(JSON.stringify(msg));
     }
+  };
+
+  const runLocalUndoRedo = (kind: "undo" | "redo", focusTextarea = false) => {
+    const rc = clientRef.current;
+    if (!rc) return;
+    const prevText = rc.getText();
+    const { opsToSend, caretAnchor } = kind === "undo" ? rc.undo() : rc.redo();
+    if (caretAnchor && rc.getText() !== prevText) {
+      pendingSelectionRef.current = { start: caretAnchor, end: caretAnchor };
+      if (focusTextarea && textareaRef.current) {
+        textareaRef.current.focus();
+      }
+    } else {
+      pendingSelectionRef.current = null;
+    }
+    flushLocalResult(opsToSend);
   };
 
   const sendCursorAnchor = () => {
@@ -1035,7 +1063,21 @@ export function App() {
                     onSelect={sendCursorAnchor}
                     onKeyUp={sendCursorAnchor}
                     onClick={sendCursorAnchor}
+                    onKeyDown={(e) => {
+                      if (isViewer && online) return;
+                      const mod = e.metaKey || e.ctrlKey;
+                      if (!mod) return;
+                      const key = e.key.toLowerCase();
+                      if (key === "z" && !e.shiftKey) {
+                        e.preventDefault();
+                        runLocalUndoRedo("undo");
+                      } else if ((key === "z" && e.shiftKey) || key === "y") {
+                        e.preventDefault();
+                        runLocalUndoRedo("redo");
+                      }
+                    }}
                     onChange={(e) => {
+                      pendingSelectionRef.current = null;
                       if (!clientRef.current) return;
                       const { opsToSend } = clientRef.current.applyLocalText(e.target.value);
                       flushLocalResult(opsToSend);
@@ -1073,9 +1115,7 @@ export function App() {
               {canUndo && (
                 <button
                   className="ghost-text-btn"
-                  onClick={() =>
-                    clientRef.current && flushLocalResult(clientRef.current.undo().opsToSend)
-                  }
+                  onClick={() => runLocalUndoRedo("undo", true)}
                 >
                   Undo
                 </button>
@@ -1083,9 +1123,7 @@ export function App() {
               {canRedo && (
                 <button
                   className="ghost-text-btn"
-                  onClick={() =>
-                    clientRef.current && flushLocalResult(clientRef.current.redo().opsToSend)
-                  }
+                  onClick={() => runLocalUndoRedo("redo", true)}
                 >
                   Redo
                 </button>

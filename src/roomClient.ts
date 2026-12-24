@@ -156,12 +156,53 @@ export class RoomClient {
     return this.recordLocalOps(ops);
   }
 
-  undo(): { opsToSend: FugueOp[] } {
-    return this.recordLocalOps(this.doc.undo());
+  /**
+   * Compute a tombstone-safe `CursorAnchor` for the caret after a local `undo()` or `redo()`.
+   * - For re-inserted ops (undo of delete / redo of insert): places caret right after the restored run.
+   * - For deleted ops (undo of insert / redo of delete): places caret at the deletion point.
+   */
+  private anchorAfterLocalOps(ops: FugueOp[]): CursorAnchor | null {
+    if (ops.length === 0) return null;
+    let bestAnchor: CursorAnchor | null = null;
+    let bestOffset = -1;
+    let isInsertBatch = false;
+
+    for (const op of ops) {
+      if (op.tag === "insert") {
+        isInsertBatch = true;
+        const anchor: CursorAnchor = { id: op.id, bias: "right" };
+        const offset = this.doc.resolveAnchor(anchor);
+        if (bestAnchor === null || offset > bestOffset) {
+          bestAnchor = anchor;
+          bestOffset = offset;
+        }
+      }
+    }
+    if (isInsertBatch && bestAnchor) return bestAnchor;
+
+    for (const op of ops) {
+      if (op.tag === "delete") {
+        const anchor: CursorAnchor = { id: op.target, bias: "left" };
+        const offset = this.doc.resolveAnchor(anchor);
+        if (bestAnchor === null || offset < bestOffset) {
+          bestAnchor = anchor;
+          bestOffset = offset;
+        }
+      }
+    }
+    return bestAnchor;
   }
 
-  redo(): { opsToSend: FugueOp[] } {
-    return this.recordLocalOps(this.doc.redo());
+  undo(): { opsToSend: FugueOp[]; caretAnchor: CursorAnchor | null } {
+    const ops = this.doc.undo();
+    const { opsToSend } = this.recordLocalOps(ops);
+    return { opsToSend, caretAnchor: this.anchorAfterLocalOps(ops) };
+  }
+
+  redo(): { opsToSend: FugueOp[]; caretAnchor: CursorAnchor | null } {
+    const ops = this.doc.redo();
+    const { opsToSend } = this.recordLocalOps(ops);
+    return { opsToSend, caretAnchor: this.anchorAfterLocalOps(ops) };
   }
 
   /** Called when `NoteRoom` confirms our ops were persisted. */
