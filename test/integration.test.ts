@@ -89,6 +89,10 @@ class WsInbox<T> {
     }
   }
 
+  drain() {
+    this.queue.length = 0;
+  }
+
   close() {
     try {
       this.ws.close(1000, "done");
@@ -708,11 +712,13 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "rejected" }
     >;
     assert.equal(badBatchRej.reason, "Invalid CRDT operation.");
+    // Drain any queued presence messages from before closing so 9d strictly observes the close broadcast!
+    aliceWs.drain();
     badBatchWs.close();
 
     // 9d. Closing a socket immediately excludes the departing peer from broadcasted presence
     const presAfterClose = (await aliceWs.nextWhere(
-      (m) => m.type === "presence" && !m.peers.some((p) => p.replicaId === repId),
+      (m) => m.type === "presence",
     )) as Extract<ServerRoomMessage, { type: "presence" }>;
     assert.equal(
       presAfterClose.peers.some((p) => p.replicaId === repId),
@@ -750,6 +756,90 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       emojiCaretClient.offsetToUtf16(emojiCaretClient.resolveAnchor(emojiRedo.caretAnchor)),
       2,
     );
+
+    // 9f-fuzz. Multi-step undo/redo fuzz test (600 randomized runs + exact Delete-twice regression)
+    // Exact regression: "hi there" -> Delete twice at index 0 -> Ctrl+Z twice -> MUST be "hi there" (never "ih there"!)
+    const delTwice = new RoomClient();
+    delTwice.insert(0, "hi there");
+    delTwice.delete(0, 1);
+    delTwice.delete(0, 1);
+    assert.equal(delTwice.getText(), " there");
+    delTwice.undo();
+    assert.equal(delTwice.getText(), "i there");
+    delTwice.undo();
+    assert.equal(delTwice.getText(), "hi there");
+    delTwice.redo();
+    assert.equal(delTwice.getText(), "i there");
+    delTwice.redo();
+    assert.equal(delTwice.getText(), " there");
+
+    // 600-run seeded multi-step undo/redo fuzz test against an exact history-stack oracle
+    let seed = 0x51a7f00d;
+    const rand = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % n;
+    };
+    const alphabet = ["a", "b", "c", "d", " ", "x", "y", "z"];
+    for (let run = 0; run < 600; run++) {
+      const rc = new RoomClient();
+      const history: string[] = [""];
+      let cursor = 0;
+      const steps = 12 + rand(12);
+      for (let step = 0; step < steps; step++) {
+        const curText = history[cursor];
+        const opKind = rand(5);
+        if (opKind === 0 && cursor > 0) {
+          rc.undo();
+          cursor -= 1;
+        } else if (opKind === 1 && cursor < history.length - 1) {
+          rc.redo();
+          cursor += 1;
+        } else if (opKind === 2 && curText.length > 0) {
+          const pos = rand(curText.length);
+          const count = 1 + rand(Math.min(3, curText.length - pos));
+          rc.delete(pos, count);
+          const next = curText.slice(0, pos) + curText.slice(pos + count);
+          history.splice(cursor + 1, history.length, next);
+          cursor += 1;
+        } else if (opKind === 3 && curText.length > 0) {
+          // Selection replacement via applyLocalText
+          const pos = rand(curText.length);
+          const count = 1 + rand(Math.min(3, curText.length - pos));
+          const ins = alphabet[rand(alphabet.length)] + alphabet[rand(alphabet.length)];
+          const next = curText.slice(0, pos) + ins + curText.slice(pos + count);
+          if (next !== curText) {
+            rc.applyLocalText(next);
+            history.splice(cursor + 1, history.length, next);
+            cursor += 1;
+          }
+        } else {
+          const pos = rand(curText.length + 1);
+          const len = 1 + rand(3);
+          let ins = "";
+          for (let k = 0; k < len; k++) ins += alphabet[rand(alphabet.length)];
+          rc.insert(pos, ins);
+          const next = curText.slice(0, pos) + ins + curText.slice(pos);
+          history.splice(cursor + 1, history.length, next);
+          cursor += 1;
+        }
+        assert.equal(
+          rc.getText(),
+          history[cursor],
+          `Undo/redo fuzz mismatch on run ${run}, step ${step}`,
+        );
+      }
+      // Unwind all the way back to "" and redo all the way forward
+      while (cursor > 0) {
+        rc.undo();
+        cursor -= 1;
+        assert.equal(rc.getText(), history[cursor], `Unwind mismatch on run ${run}`);
+      }
+      while (cursor < history.length - 1) {
+        rc.redo();
+        cursor += 1;
+        assert.equal(rc.getText(), history[cursor], `Replay mismatch on run ${run}`);
+      }
+    }
 
     // 9f. Undo/redo survives reconnect AND offline re-IDing!
     const undoNoteRes = await api(aliceJar, "/api/notes", {

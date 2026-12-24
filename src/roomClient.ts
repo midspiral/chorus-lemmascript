@@ -231,11 +231,15 @@ export class RoomClient {
     }
 
     if (deleted.length === 0 && inserted.length === 0) return;
-    const anchorId = deleted.length > 0 ? deleted[0].id : inserted[0].id;
+    // Anchor to the character to the LEFT (bias "right") so multiple sequential
+    // deletes + undos restore characters in their exact original order (never "ih there")!
+    const firstId = inserted.length > 0 ? inserted[0].id : deleted[0].id;
+    const start = this.doc.resolveAnchor({ id: firstId, bias: "left" });
+    const anchor = this.doc.createAnchor(start, "right");
     this.undoStack.push({
       deleted,
       inserted,
-      anchor: { id: anchorId, bias: "left" },
+      anchor,
     });
     this.redoStack = [];
   }
@@ -350,11 +354,10 @@ export class RoomClient {
       }
     }
 
-    const remappedAnchorId = idMap.get(idKey(entry.anchor.id)) ?? entry.anchor.id;
     const inverse: RoomUndoEntry = {
       deleted: newlyDeleted,
       inserted: newlyInserted,
-      anchor: { id: remappedAnchorId, bias: entry.anchor.bias },
+      anchor: entry.anchor,
     };
 
     return {
