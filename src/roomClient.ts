@@ -185,9 +185,11 @@ export class RoomClient {
 
   /**
    * Handle `welcome` from `NoteRoom`:
-   *   1. Promote any in-flight ops authored under THIS live instance's own
-   *      previously server-assigned `replicaId` that already reached the server.
-   *      (Never trust `opKnownByServer` for restored/cloned/provisional ops!)
+   *   1. Promote any unsynced ops with a server-assigned ID (or `delete`) that
+   *      already reached the server. Loaded/cloned tabs always author new ops
+   *      under `PROVISIONAL_REPLICA_ID` and `NoteRoom` never reuses a replica ID,
+   *      so any non-provisional ID in `unsyncedOps` is guaranteed to be that exact
+   *      original op (preventing reload-before-ack and legacy-snapshot duplication).
    *   2. Apply `msg.delta` to `committedDoc`.
    *   3. Remap every remaining unsynced local op (IDs, parents, and delete targets)
    *      onto the fresh server-assigned `msg.replicaId`.
@@ -196,15 +198,13 @@ export class RoomClient {
   onWelcome(
     msg: Extract<ServerRoomMessage, { type: "welcome" }>,
   ): { opsToSend: FugueOp[]; remapAnchor: (a: CursorAnchor) => CursorAnchor } {
-    const prevAssigned = this.assignedReplicaId;
     const stillUnsynced: FugueOp[] = [];
     const newlyConfirmed: FugueOp[] = [];
 
     for (const op of this.unsyncedOps) {
-      const ownedByLivePrevReplica =
-        prevAssigned !== null &&
-        ((op.tag === "insert" && op.id.replica === prevAssigned) || op.tag === "delete");
-      if (ownedByLivePrevReplica && opKnownByServer(op, msg.serverSyncState)) {
+      const hasServerAssignedId =
+        op.tag === "delete" || op.id.replica !== PROVISIONAL_REPLICA_ID;
+      if (hasServerAssignedId && opKnownByServer(op, msg.serverSyncState)) {
         newlyConfirmed.push(op);
       } else {
         stillUnsynced.push(op);

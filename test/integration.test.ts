@@ -465,26 +465,64 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(aliceClient.getText(), "helloBOBPX world");
     assert.equal(bobClient.getText(), "helloBOBPX world");
 
+    // 6b. Reload-before-ack regression: Bob sends "!" which reaches the server,
+    //     but Bob reloads from sessionStorage BEFORE receiving `ack` -> MUST stay "!" (never "!!")!
+    const { opsToSend: unackedBang } = bobClient.insert(bobClient.getDoc().length, "!");
+    const snapshotBeforeAck = bobClient.save();
+    bobWs3.send({ type: "ops", ops: unackedBang });
+    // Wait until server commits & broadcasts "!" to Alice (Bob ignores his own ack and reloads!)
+    const aliceGotUnackedBang = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    aliceClient.onRemoteOps(aliceGotUnackedBang.ops);
+    assert.equal(aliceClient.getText(), "helloBOBPX world!");
+    bobWs3.close();
+
+    const bobReloaded = RoomClient.load(snapshotBeforeAck);
+    const bobWsReload = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    bobWsReload.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
+    const reloadWelcome = (await bobWsReload.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    const { opsToSend: reloadResend } = bobReloaded.onWelcome(reloadWelcome);
+    assert.equal(reloadResend.length, 0, "Already-committed op must NOT be re-sent after reload!");
+    assert.equal(bobReloaded.getText(), "helloBOBPX world!");
+    assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobReloaded.getDoc()), true);
+
+    // Undo the "!" cleanly so the remaining tests continue from "helloBOBPX world"
+    const { opsToSend: delReloadBang } = bobReloaded.delete(bobReloaded.getDoc().length - 1, 1);
+    await sendAndAck(bobWsReload, bobReloaded, delReloadBang);
+    const aliceGotDelBang = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
+      ServerRoomMessage,
+      { type: "ops" }
+    >;
+    aliceClient.onRemoteOps(aliceGotDelBang.ops);
+    assert.equal(aliceClient.getText(), "helloBOBPX world");
+    // Continue section 7 using the reloaded Bob client/socket
+    const bobWs3Next = bobWsReload;
+
     // 7. Blocking Bug #3 regression: Offline delete NEVER deletes Alice's concurrent text!
     //    Bob goes offline and deletes "hello" (index 0..5); Alice prepends "ALICE " ->
     //    must converge to "ALICE BOBPX world" (Alice's text completely intact!).
-    bobWs3.close();
-    bobClient.onDisconnect();
-    bobClient.delete(0, 5); // deletes "hello"
+    bobWs3Next.close();
+    bobReloaded.onDisconnect();
+    bobReloaded.delete(0, 5); // deletes "hello"
 
     const { opsToSend: alicePrefixOps } = aliceClient.insert(0, "ALICE ");
     await sendAndAck(aliceWs, aliceClient, alicePrefixOps);
 
     const bobWs4 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs4.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    bobWs4.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
     const bobDelWelcome = (await bobWs4.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
-    const { opsToSend: bobDelOps } = bobClient.onWelcome(bobDelWelcome);
+    const { opsToSend: bobDelOps } = bobReloaded.onWelcome(bobDelWelcome);
     assert.equal(bobDelOps.length, 5);
     assert.ok(bobDelOps.every((op) => op.tag === "delete"));
-    await sendAndAck(bobWs4, bobClient, bobDelOps);
+    await sendAndAck(bobWs4, bobReloaded, bobDelOps);
 
     const aliceGotDel = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
@@ -493,12 +531,12 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     aliceClient.onRemoteOps(aliceGotDel.ops);
 
     assert.equal(aliceClient.getText(), "ALICE BOBPX world");
-    assert.equal(bobClient.getText(), "ALICE BOBPX world");
-    assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
+    assert.equal(bobReloaded.getText(), "ALICE BOBPX world");
+    assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobReloaded.getDoc()), true);
 
     // 8. Blocking Bug #4 regression: Missing causal parent rejected (never buffered as orphan)
     //    + replica spoofing + oversized batch + rollback clears replicaId so reconnect gets fresh ID!
-    const bobRepBeforeRej = bobClient.getAssignedReplicaId()!;
+    const bobRepBeforeRej = bobReloaded.getAssignedReplicaId()!;
     const orphanOp: FugueOp = {
       tag: "insert",
       id: { replica: bobRepBeforeRej, counter: 500 },
@@ -542,19 +580,19 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.ok(hugeRej.reason.includes("too large"));
 
     // Client handles rollback -> clears replicaId & disconnects -> reconnect gets strictly fresh ID!
-    bobClient.onRejected(orphanRej);
-    assert.equal(bobClient.getAssignedReplicaId(), null);
-    assert.equal(bobClient.isConnected(), false);
+    bobReloaded.onRejected(orphanRej);
+    assert.equal(bobReloaded.getAssignedReplicaId(), null);
+    assert.equal(bobReloaded.isConnected(), false);
     bobWs4.close();
 
     const bobWs5 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs5.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
+    bobWs5.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
     const bobAfterRejWelcome = (await bobWs5.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
     assert.ok(bobAfterRejWelcome.replicaId > bobRepBeforeRej);
-    bobClient.onWelcome(bobAfterRejWelcome);
+    bobReloaded.onWelcome(bobAfterRejWelcome);
 
     // 9. Collaborative Undo + Anchored Caret + Durable Object restart persistence
     const aliceAnchor = aliceClient.createAnchor(5, "right"); // after "ALICE"
@@ -564,7 +602,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "ops" }
     >;
-    bobClient.onRemoteOps(bobGotBang.ops);
+    bobReloaded.onRemoteOps(bobGotBang.ops);
     assert.equal(aliceClient.getText(), "ALICE! BOBPX world");
     assert.equal(aliceClient.resolveAnchor(aliceAnchor), 5);
 
@@ -574,9 +612,9 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "ops" }
     >;
-    bobClient.onRemoteOps(bobGotUndo.ops);
+    bobReloaded.onRemoteOps(bobGotUndo.ops);
     assert.equal(aliceClient.getText(), "ALICE BOBPX world");
-    assert.equal(bobClient.getText(), "ALICE BOBPX world");
+    assert.equal(bobReloaded.getText(), "ALICE BOBPX world");
 
     // 9b. Emoji code-point sync + UTF-16 caret preservation (fugue-lemmascript@468d414)
     const { opsToSend: emojiOps } = aliceClient.insert(aliceClient.getDoc().length, " 🚀");
@@ -586,9 +624,9 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "ops" }
     >;
-    bobClient.onRemoteOps(bobGotEmoji.ops);
+    bobReloaded.onRemoteOps(bobGotEmoji.ops);
     assert.equal(aliceClient.getText(), "ALICE BOBPX world 🚀");
-    assert.equal(bobClient.getText(), "ALICE BOBPX world 🚀");
+    assert.equal(bobReloaded.getText(), "ALICE BOBPX world 🚀");
     // Caret right after "🚀" in UTF-16 is length 21, which maps to node offset 20 and back to 21!
     const utf16End = aliceClient.getText().length;
     const emojiEndAnchor = aliceClient.createAnchor(aliceClient.utf16ToOffset(utf16End), "right");
