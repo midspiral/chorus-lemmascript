@@ -1127,6 +1127,17 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       import { DurableObject } from "cloudflare:workers";
       export class NoteRoom extends DurableObject {
         async fetch(request) {
+          const url = new URL(request.url);
+          if (request.method === "GET" && url.pathname === "/inspect") {
+            const doc = await this.ctx.storage.get("doc");
+            let batchCount = 0;
+            try {
+              batchCount = this.ctx.storage.sql
+                .exec("SELECT COUNT(*) AS cnt FROM fugue_batches")
+                .toArray()[0].cnt;
+            } catch {}
+            return Response.json({ hasDoc: doc !== undefined, doc: doc ?? null, batchCount });
+          }
           const body = await request.json();
           await this.ctx.storage.put({ meta: body.meta, doc: body.doc });
           return new Response("ok");
@@ -1191,6 +1202,38 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       }),
     });
     assert.equal(seedCorrupt.status, 200);
+
+    // Wave 2: valid JSON legacy KV snapshot with a missing parent (leaves unresolved pending op!)
+    const orphanDocJson = JSON.stringify({
+      version: 1,
+      replicaId: 2,
+      counter: 1,
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: 2, counter: 1 },
+          parent: { replica: 99, counter: 1 },
+          side: "right",
+          value: "x",
+        },
+      ],
+      pending: [],
+    });
+    const seedOrphan = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=norphan1", {
+      method: "POST",
+      body: JSON.stringify({
+        meta: {
+          id: "norphan1",
+          title: "Orphan Legacy Note",
+          members: { "alice@example.com": "owner" },
+          nextReplicaId: 3,
+          updatedAt: Date.now(),
+          deleted: false,
+        },
+        doc: orphanDocJson,
+      }),
+    });
+    assert.equal(seedOrphan.status, 200);
     await seederMf.dispose();
 
     // 2. Boot the REAL upgraded production worker against the exact same DO persistence directory!
@@ -1269,7 +1312,15 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
     });
     assert.equal(corruptWs.status, 500);
 
-    // Restart prod worker again -> migrated note persists in SQLite fugue_batches & corrupt stays 500!
+    // Wave 2: Legacy note with unresolved pending op MUST report 500 and NEVER delete KV "doc"!
+    const orphanRes1 = await api("/api/notes/norphan1");
+    assert.equal(orphanRes1.status, 500);
+    const orphanWs = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/norphan1/ws", {
+      headers: { Upgrade: "websocket", Cookie: jar.header() },
+    });
+    assert.equal(orphanWs.status, 500);
+
+    // Restart prod worker again -> migrated note persists in SQLite fugue_batches & corrupt/orphan stay 500!
     await mf.dispose();
     mf = makeProd();
 
@@ -1280,7 +1331,40 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
     const corruptAfterRestart = await api("/api/notes/ncorrupt1");
     assert.equal(corruptAfterRestart.status, 500);
 
+    const orphanAfterRestart = await api("/api/notes/norphan1");
+    assert.equal(orphanAfterRestart.status, 500);
+
     await mf.dispose();
+
+    // Inspect raw durable storage directly to verify "doc" was retained intact for norphan1
+    // (and deleted after successful migration for nlegacy1)!
+    const inspectorMf = new Miniflare({
+      ...convertV4MiniflareOptions({
+        name: "chorus-legacy-test",
+        modules: true,
+        script: seederScript,
+        compatibilityDate: "2026-11-30",
+        durableObjects: {
+          NOTE_ROOMS: { className: "NoteRoom", useSQLite: true },
+          USER_INDEX: { className: "UserIndex", useSQLite: true },
+        },
+        durableObjectsPersist: dir,
+      }),
+      resourcePersistencePath: dir,
+    });
+    const inspOrphan = (await (
+      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=norphan1")
+    ).json()) as { hasDoc: boolean; doc: string | null; batchCount: number };
+    assert.equal(inspOrphan.hasDoc, true, "KV 'doc' MUST be retained when replay leaves pending ops!");
+    assert.equal(inspOrphan.doc, orphanDocJson);
+    assert.equal(inspOrphan.batchCount, 0, "Zero SQLite batches may be written on failed migration!");
+
+    const inspLegacy = (await (
+      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=nlegacy1")
+    ).json()) as { hasDoc: boolean; doc: string | null; batchCount: number };
+    assert.equal(inspLegacy.hasDoc, false, "KV 'doc' should be deleted after clean migration");
+    assert.ok(inspLegacy.batchCount >= 1);
+    await inspectorMf.dispose();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

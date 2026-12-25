@@ -595,12 +595,6 @@ export class NoteRoom extends DurableObject<Env> {
             const batchRows = this.ctx.storage.sql
               .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
               .toArray();
-            let legacyOps: FugueOp[] = [];
-            if (savedLegacyDoc) {
-              const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
-              legacyOps = legacyDoc.getOpLog();
-              if (legacyOps.length > 0) batches.push(legacyOps);
-            }
             for (const row of batchRows) {
               const parsed = JSON.parse(String(row.ops_json)) as unknown;
               if (!Array.isArray(parsed)) {
@@ -616,12 +610,36 @@ export class NoteRoom extends DurableObject<Env> {
               String(r.owner_email),
             ]);
 
-            this.room = this.createSyncRoom(savedMeta.id, batches, owners);
+            if (savedLegacyDoc !== undefined) {
+              if (typeof savedLegacyDoc !== "string") {
+                throw new Error("Corrupt legacy KV note snapshot");
+              }
+              const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
+              if (legacyDoc.pendingCount > 0) {
+                throw new Error(
+                  `Legacy note snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
+                );
+              }
+              const legacyOps = legacyDoc.getOpLog();
+              let opsToWrite: FugueOp[] = [];
+              if (batches.length === 0) {
+                opsToWrite = legacyOps;
+              } else if (legacyOps.length > 0) {
+                // Recovery if a previous migration committed SQLite rows but crashed before deleting "doc"
+                const existingRoom = this.createSyncRoom(savedMeta.id, batches, owners);
+                opsToWrite = legacyDoc.exportDelta(existingRoom.getDoc().getSyncState());
+              }
 
-            // Seamlessly migrate legacy single-key KV "doc" snapshot to SQLite batch rows
-            if (savedLegacyDoc) {
-              if (batchRows.length === 0 && legacyOps.length > 0) {
-                const chunks = chunkOps(legacyOps, 2_000);
+              const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches;
+              const migratedRoom = this.createSyncRoom(savedMeta.id, candidateBatches, owners);
+              if (migratedRoom.getDoc().pendingCount > 0) {
+                throw new Error(
+                  `Migrated note left ${migratedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
+                );
+              }
+
+              if (opsToWrite.length > 0) {
+                const chunks = chunkOps(opsToWrite, 2_000);
                 this.ctx.storage.transactionSync(() => {
                   for (const chunk of chunks) {
                     this.ctx.storage.sql.exec(
@@ -632,6 +650,15 @@ export class NoteRoom extends DurableObject<Env> {
                 });
               }
               await ctx.storage.delete("doc");
+              this.room = migratedRoom;
+            } else {
+              const loadedRoom = this.createSyncRoom(savedMeta.id, batches, owners);
+              if (loadedRoom.getDoc().pendingCount > 0) {
+                throw new Error(
+                  `Stored note batches left ${loadedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
+                );
+              }
+              this.room = loadedRoom;
             }
 
             // Re-register any open hibernated WebSockets on DO wakeup
