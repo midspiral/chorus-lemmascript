@@ -16,6 +16,7 @@
  *   8. Native browser Undo after select-all preserves a concurrent remote deletion ("abc" -> "ac", never "abc")
  *   9. Inverse sidebar race: delayed initial WS W1=[] followed by W2=[Note] after HTTP [Note] never wipes an offline deletion
  *  10. Newly created note deleted by another client disappears cleanly from the creator's sidebar
+ *  11. Full sessionStorage + 4,906-char offline draft + revocation preserves ALL 4,906 characters across sidebar switch
  */
 
 import assert from "node:assert/strict";
@@ -898,6 +899,91 @@ try {
     );
     await ctxE.close();
     console.log("ok   chorus browser test 10: newly created note deleted by another client disappeared cleanly");
+  }
+
+  // ── Test 11 (Wave 1.3 P1): Full sessionStorage + 4,906-char draft + revocation recovers ALL 4,906 chars! ──
+  {
+    await ctxB.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+    const fullNote = await createAndShareNote(pageA, "Full Storage Revoke Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Full Storage Revoke Note");
+
+    // Bob goes offline so edits stay local and NoteRoom WS cannot send `{ type: "revoked" }`
+    // (forcing removal to flow exclusively through UserIndex sidebar switch + async confirmation!)
+    await pageB.locator('button[title*="Live sync connected"]').click();
+    const taB = pageB.locator("textarea.paper-body");
+    await taB.focus();
+
+    // Type initial 6 chars (persisted to sessionStorage)
+    await pageB.keyboard.type("SAVED6");
+    assert.equal(await taB.inputValue(), "SAVED6");
+
+    // Fill browser sessionStorage until QuotaExceededError so further saves fail!
+    await pageB.evaluate(() => {
+      let i = 0;
+      const chunk = "Q".repeat(64 * 1024);
+      while (true) {
+        try {
+          sessionStorage.setItem(`__quota_fill_${i++}`, chunk);
+        } catch {
+          break;
+        }
+      }
+    });
+
+    // Paste 4,900 more chars (cannot fit in full sessionStorage -> held in memory only!)
+    const extra = "X".repeat(4_900);
+    await pageB.keyboard.insertText(extra);
+    assert.equal((await taB.inputValue()).length, 4_906);
+    await pageB
+      .getByText("Browser storage is full")
+      .waitFor({ state: "visible", timeout: 5_000 });
+
+    // Alice revokes Bob -> UserIndex pushes sidebar update WITHOUT Full Storage Revoke Note,
+    // immediately switching Bob back to Bob Fallback Note while 403 confirmation is in flight!
+    const revokeStatus = await pageA.evaluate(async (noteId) => {
+      const res = await fetch(
+        `/api/notes/${encodeURIComponent(noteId)}/members/${encodeURIComponent("bob@example.com")}`,
+        { method: "DELETE" },
+      );
+      return res.status;
+    }, fullNote.id);
+    assert.equal(revokeStatus, 200);
+
+    await pageB.waitForFunction(
+      () => document.querySelector("input.paper-title")?.value !== "Full Storage Revoke Note",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    const revBanner = pageB.locator('[data-testid="revoked-draft-banner"]').first();
+    await revBanner.waitFor({ state: "visible", timeout: 10_000 });
+    await revBanner.getByRole("button", { name: "Copy unsaved text" }).click();
+    await revBanner.getByRole("button", { name: "Copied!" }).waitFor({
+      state: "visible",
+      timeout: 5_000,
+    });
+
+    const copied = await pageB.evaluate(() => navigator.clipboard.readText());
+    assert.equal(
+      copied.length,
+      4_906,
+      `Expected ALL 4,906 draft characters recovered after storage filled, got ${copied.length}`,
+    );
+    assert.equal(copied, "SAVED6" + extra);
+
+    // Clean up quota filler keys and dismiss banner
+    await pageB.evaluate(() => {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith("__quota_fill_")) sessionStorage.removeItem(k);
+      }
+    });
+    await revBanner.getByRole("button", { name: "Dismiss" }).click();
+    await pageB.locator('[data-testid="revoked-draft-banner"]').waitFor({
+      state: "hidden",
+      timeout: 5_000,
+    });
+    console.log("ok   chorus browser test 11: full sessionStorage + revocation preserved ALL 4,906 draft characters");
   }
 
   await ctxA.close();

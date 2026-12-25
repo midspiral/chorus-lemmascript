@@ -302,6 +302,8 @@ export function App() {
   const knownLiveNotesRef = useRef<Map<string, string>>(new Map());
   const latestIndexRevRef = useRef(-1);
   const confirmingRemovalRef = useRef<Set<string>>(new Set());
+  const pendingRemovalClientsRef = useRef<Map<string, SyncClient>>(new Map());
+  const inMemoryFallbackRef = useRef<Map<string, SyncClient>>(new Map());
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
   const storageWarningDismissedRef = useRef(false);
@@ -430,8 +432,12 @@ export function App() {
     (noteId: string, rc: SyncClient) => {
       try {
         sessionStorage.setItem(storageKey(noteId), rc.save());
+        inMemoryFallbackRef.current.delete(noteId);
         setStorageWarning(false);
       } catch {
+        // Keep the live SyncClient in memory when sessionStorage is full so switching
+        // notes or confirming revocation never loses unpersisted draft characters.
+        inMemoryFallbackRef.current.set(noteId, rc);
         if (!storageWarningDismissedRef.current) {
           setStorageWarning(true);
         }
@@ -462,7 +468,14 @@ export function App() {
     (noteId: string, titleHint?: string) => {
       const activeRc =
         clientRef.current && clientRef.current.getRoomId() === noteId ? clientRef.current : null;
-      let rc: SyncClient | null = activeRc;
+      const heldRc =
+        pendingRemovalClientsRef.current.get(noteId) ??
+        inMemoryFallbackRef.current.get(noteId) ??
+        null;
+      pendingRemovalClientsRef.current.delete(noteId);
+      inMemoryFallbackRef.current.delete(noteId);
+
+      let rc: SyncClient | null = activeRc ?? heldRc;
       if (!rc) {
         try {
           const saved = sessionStorage.getItem(storageKey(noteId));
@@ -483,17 +496,21 @@ export function App() {
           rc.resetForRoom(noteId);
         }
       }
-      const combined = rescued + preflight;
-      if (combined.length > 0) {
-        recordRevokedDraft(noteId, combined, titleHint);
-      }
 
+      // Free the removed note's storage keys BEFORE recording `revokedDrafts` so
+      // `persistRevokedDrafts` has quota headroom when `sessionStorage` was full.
       try {
         sessionStorage.removeItem(storageKey(noteId));
         sessionStorage.removeItem(preflightKey(noteId));
       } catch {
         // ignore
       }
+
+      const combined = rescued + preflight;
+      if (combined.length > 0) {
+        recordRevokedDraft(noteId, combined, titleHint);
+      }
+
       if (selectedIdRef.current === noteId) {
         setPreflightDraftText("");
         if (activeRc) syncUiFromClient();
@@ -518,10 +535,11 @@ export function App() {
           rescueAndClearRemovedNote(noteId, titleHint);
         })
         .catch(() => {
-          // Transient network failure — keep stored snapshot intact until confirmed.
+          // Transient network failure — keep stored & in-memory draft intact until confirmed.
         })
         .finally(() => {
           confirmingRemovalRef.current.delete(noteId);
+          pendingRemovalClientsRef.current.delete(noteId);
         });
     },
     [email, rescueAndClearRemovedNote],
@@ -609,6 +627,8 @@ export function App() {
     knownLiveNotesRef.current.clear();
     latestIndexRevRef.current = -1;
     confirmingRemovalRef.current.clear();
+    pendingRemovalClientsRef.current.clear();
+    inMemoryFallbackRef.current.clear();
     if (!email) {
       setNotes([]);
       setNotesLoaded(false);
@@ -670,7 +690,20 @@ export function App() {
           // ignore
         }
 
+        for (const [id] of inMemoryFallbackRef.current) {
+          if (!listIds.has(id) && !omitted.has(id)) {
+            const titleHint = notesRef.current.find((n) => n.id === id)?.title;
+            omitted.set(id, titleHint);
+          }
+        }
+
         for (const [removedId, titleHint] of omitted) {
+          // Preserve the live active SyncClient in memory across the async 403/404
+          // confirmation so switching `selectedId` cannot drop drafts that could not
+          // fit into a full `sessionStorage`.
+          if (clientRef.current && clientRef.current.getRoomId() === removedId) {
+            pendingRemovalClientsRef.current.set(removedId, clientRef.current);
+          }
           confirmAndRescueRemovedNote(removedId, titleHint);
         }
 
@@ -746,12 +779,17 @@ export function App() {
     }
 
     const noteId = selectedId;
+    const cachedInMemory = inMemoryFallbackRef.current.get(noteId);
     let rc: SyncClient;
-    try {
-      const saved = sessionStorage.getItem(storageKey(noteId));
-      rc = saved ? SyncClient.load(saved, { roomId: noteId }) : new SyncClient({ roomId: noteId });
-    } catch {
-      rc = new SyncClient({ roomId: noteId });
+    if (cachedInMemory) {
+      rc = cachedInMemory;
+    } else {
+      try {
+        const saved = sessionStorage.getItem(storageKey(noteId));
+        rc = saved ? SyncClient.load(saved, { roomId: noteId }) : new SyncClient({ roomId: noteId });
+      } catch {
+        rc = new SyncClient({ roomId: noteId });
+      }
     }
     clientRef.current = rc;
     syncUiFromClient();
@@ -1390,6 +1428,8 @@ export function App() {
                 // ignore
               }
               setRevokedDrafts([]);
+              pendingRemovalClientsRef.current.clear();
+              inMemoryFallbackRef.current.clear();
               setEmail(null);
               setNotes([]);
               setSelectedId(null);
