@@ -14,6 +14,8 @@
  *   6. Access revoked while awaitingResync === true preserves BOTH previously rejected and in-resync text
  *   7. Access revoked after switching to another note rescues the removed note's draft and deletes its stored body
  *   8. Native browser Undo after select-all preserves a concurrent remote deletion ("abc" -> "ac", never "abc")
+ *   9. Inverse sidebar race: delayed initial WS W1=[] followed by W2=[Note] after HTTP [Note] never wipes an offline deletion
+ *  10. Newly created note deleted by another client disappears cleanly from the creator's sidebar
  */
 
 import assert from "node:assert/strict";
@@ -724,6 +726,178 @@ try {
     assert.equal(await taA.inputValue(), "ac");
     assert.equal(await taB.inputValue(), "ac");
     console.log("ok   chorus browser test 8: native browser Undo after select-all preserved Bob's deletion -> 'ac'");
+  }
+
+  // ── Test 9 (Wave 1.2 #2a): Inverse sidebar race — initial WS W1=[] + W2=[Note] after HTTP [Note] preserves offline deletion ──
+  {
+    const ctxD = await browser.newContext();
+    const pageD = await ctxD.newPage();
+
+    let holdIndexWs = true;
+    const heldIndexFrames = [];
+    let wsConnectedResolve;
+    const wsConnected = new Promise((r) => {
+      wsConnectedResolve = r;
+    });
+    let releaseHttpNotes;
+    const httpNotesGate = new Promise((r) => {
+      releaseHttpNotes = r;
+    });
+    let interceptedHttpNotes = false;
+    let indexClientWs = null;
+
+    await pageD.routeWebSocket(/\/api\/index\/ws/, (ws) => {
+      indexClientWs = ws;
+      const server = ws.connectToServer();
+      server.onMessage((msg) => {
+        wsConnectedResolve();
+        if (holdIndexWs) {
+          heldIndexFrames.push(() => ws.send(msg));
+          return;
+        }
+        ws.send(msg);
+      });
+    });
+
+    await pageD.route("**/api/notes", async (route) => {
+      if (route.request().method() === "GET" && !interceptedHttpNotes) {
+        interceptedHttpNotes = true;
+        // Wait until WS has captured W1=[] AND Alice has shared the note so HTTP returns [Note]
+        await httpNotesGate;
+        await route.continue();
+        return;
+      }
+      await route.continue();
+    });
+
+    await signInPage(pageD, "dave@example.com");
+    await wsConnected; // W1 = { notes: [], rev: 0 } is now buffered in heldIndexFrames!
+
+    // Alice creates & shares a note with Dave -> queues genuine W2 = { notes: [Note], rev: 1 } behind W1!
+    const sharedNote = await createAndShareNote(pageA, "Inverse Race Note", "dave@example.com");
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("abc");
+    await pageA.waitForFunction(
+      async (noteId) => {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+        const data = await res.json();
+        return data.text === "abc";
+      },
+      sharedNote.id,
+      { timeout: 10_000 },
+    );
+
+    // Wait briefly so W2 is definitely buffered right behind W1 on Dave's WS
+    const startWait = Date.now();
+    while (heldIndexFrames.length < 2 && Date.now() - startWait < 5_000) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(heldIndexFrames.length >= 2, `Expected W1 & W2 buffered, got ${heldIndexFrames.length}`);
+
+    // Now release Dave's initial HTTP GET /api/notes -> returns [Inverse Race Note] ahead of W1 & W2!
+    releaseHttpNotes();
+    await openNoteInSidebar(pageD, "Inverse Race Note");
+    await pageD.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "abc",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Dave goes offline and deletes 'b' -> "ac"
+    await pageD.locator('button[title*="Live sync connected"]').click();
+    const taD = pageD.locator("textarea.paper-body");
+    await taD.focus();
+    await pageD.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(1, 2));
+    await pageD.keyboard.press("Backspace");
+    assert.equal(await taD.inputValue(), "ac");
+
+    // Deliver BOTH genuine WebSocket frames W1=[] then W2=[Note] in their exact original order!
+    holdIndexWs = false;
+    for (const deliver of heldIndexFrames.splice(0)) deliver();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(
+      await taD.inputValue(),
+      "ac",
+      "Delayed initial WS frame W1=[] wiped authorized editor's offline deletion!",
+    );
+
+    // Also test belt-and-suspenders: even an unversioned `{ type: "notes", notes: [] }` frame
+    // MUST confirm 403/404 with NoteRoom before destroying the stored snapshot!
+    indexClientWs.send(JSON.stringify({ type: "notes", notes: [] }));
+    await new Promise((r) => setTimeout(r, 250));
+    const snapStillIntact = await pageD.evaluate(
+      (noteId) => sessionStorage.getItem(`chorus_sync_v5_${noteId}_dave@example.com`),
+      sharedNote.id,
+    );
+    assert.ok(snapStillIntact, "Authorized note snapshot MUST NOT be destroyed without 403/404 confirmation!");
+    indexClientWs.send(JSON.stringify({ type: "notes", notes: [sharedNote] }));
+    await openNoteInSidebar(pageD, "Inverse Race Note").catch(() => {});
+    await pageD.locator(".doc-row", { hasText: "Inverse Race Note" }).first().click();
+
+    // Reconnect and verify Dave's deletion syncs cleanly to "ac" (NEVER "abc"!)
+    await pageD.locator('button[title*="Offline"]').click();
+    await pageD.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+    await pageA.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "ac",
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await taD.inputValue(), "ac");
+    await ctxD.close();
+    console.log("ok   chorus browser test 9: inverse sidebar race (W1=[] + W2=[Note] after HTTP) preserved offline deletion ('ac')");
+  }
+
+  // ── Test 10 (Wave 1.2 #2b): Newly created note deleted by another client disappears cleanly ──
+  {
+    const ctxE = await browser.newContext();
+    const pageE1 = await ctxE.newPage();
+    const pageE2 = await ctxE.newPage();
+
+    // Drop the creation frame (list.length === 1) on pageE1's UserIndex WS to simulate a
+    // reconnect/missed frame before pageE2 deletes the brand-new note!
+    await pageE1.routeWebSocket(/\/api\/index\/ws/, (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg));
+          if (parsed.type === "notes" && Array.isArray(parsed.notes) && parsed.notes.length === 1) {
+            return; // skip the creation WS frame on pageE1
+          }
+        } catch {
+          // pass through
+        }
+        ws.send(msg);
+      });
+    });
+
+    await signInPage(pageE1, "eve@example.com");
+    await pageE2.goto(baseUrl);
+    await pageE2.locator(".rail").waitFor({ state: "visible", timeout: 10_000 });
+
+    // pageE1 creates a new note via the real UI button
+    await pageE1.getByRole("button", { name: "New note" }).first().click();
+    await pageE1.locator(".doc-row").first().waitFor({ state: "visible", timeout: 10_000 });
+
+    // pageE2 deletes that note on the server
+    const deletedStatus = await pageE2.evaluate(async () => {
+      const listRes = await fetch("/api/notes");
+      const { notes } = await listRes.json();
+      const delRes = await fetch(`/api/notes/${encodeURIComponent(notes[0].id)}`, {
+        method: "DELETE",
+      });
+      return delRes.status;
+    });
+    assert.equal(deletedStatus, 200);
+
+    // pageE1 receives the empty list (rev 2) -> newly created note MUST vanish cleanly!
+    await pageE1.waitForFunction(
+      () => document.querySelectorAll(".doc-row").length === 0,
+      undefined,
+      { timeout: 10_000 },
+    );
+    await ctxE.close();
+    console.log("ok   chorus browser test 10: newly created note deleted by another client disappeared cleanly");
   }
 
   await ctxA.close();

@@ -258,6 +258,7 @@ interface OtpChallenge {
 
 export class UserIndex extends DurableObject<Env> {
   private notes: Record<string, NoteSummary> = {};
+  private rev = 0;
   private otpChallenges: Record<string, OtpChallenge> = {};
   private otpSendsByIp: Record<string, number[]> = {};
   private otpFailedAttempts: number[] = [];
@@ -266,15 +267,17 @@ export class UserIndex extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const [savedNotes, savedChallenges, savedSendsByIp, savedFailed, savedIpHits] =
+      const [savedNotes, savedRev, savedChallenges, savedSendsByIp, savedFailed, savedIpHits] =
         await Promise.all([
           ctx.storage.get<Record<string, NoteSummary>>("notes"),
+          ctx.storage.get<number>("rev"),
           ctx.storage.get<Record<string, OtpChallenge>>("otpChallenges"),
           ctx.storage.get<Record<string, number[]>>("otpSendsByIp"),
           ctx.storage.get<number[]>("otpFailedAttempts"),
           ctx.storage.get<number[]>("ipRateHits"),
         ]);
       if (savedNotes) this.notes = savedNotes;
+      if (typeof savedRev === "number") this.rev = savedRev;
       if (savedChallenges) this.otpChallenges = savedChallenges;
       if (savedSendsByIp) this.otpSendsByIp = savedSendsByIp;
       if (savedFailed) this.otpFailedAttempts = savedFailed;
@@ -302,7 +305,7 @@ export class UserIndex extends DurableObject<Env> {
   }
 
   private broadcastNotes() {
-    const payload = JSON.stringify({ type: "notes", notes: this.sortedNotes() });
+    const payload = JSON.stringify({ type: "notes", notes: this.sortedNotes(), rev: this.rev });
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(payload);
@@ -347,7 +350,7 @@ export class UserIndex extends DurableObject<Env> {
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
       try {
-        server.send(JSON.stringify({ type: "notes", notes: this.sortedNotes() }));
+        server.send(JSON.stringify({ type: "notes", notes: this.sortedNotes(), rev: this.rev }));
       } catch {
         // ignore
       }
@@ -517,17 +520,18 @@ export class UserIndex extends DurableObject<Env> {
     }
 
     if (request.method === "GET" && url.pathname === "/notes") {
-      return json({ notes: this.sortedNotes() });
+      return json({ notes: this.sortedNotes(), rev: this.rev });
     }
 
     if (request.method === "PUT" && url.pathname === "/upsert") {
       const summary = (await request.json()) as NoteSummary;
       await this.ctx.blockConcurrencyWhile(async () => {
         this.notes[summary.id] = summary;
-        await this.ctx.storage.put("notes", this.notes);
+        this.rev += 1;
+        await this.ctx.storage.put({ notes: this.notes, rev: this.rev });
       });
       this.broadcastNotes();
-      return json({ ok: true });
+      return json({ ok: true, rev: this.rev });
     }
 
     if (request.method === "DELETE" && url.pathname.startsWith("/notes/")) {
@@ -535,11 +539,12 @@ export class UserIndex extends DurableObject<Env> {
       await this.ctx.blockConcurrencyWhile(async () => {
         if (noteId in this.notes) {
           delete this.notes[noteId];
-          await this.ctx.storage.put("notes", this.notes);
+          this.rev += 1;
+          await this.ctx.storage.put({ notes: this.notes, rev: this.rev });
         }
       });
       this.broadcastNotes();
-      return json({ ok: true });
+      return json({ ok: true, rev: this.rev });
     }
 
     return json({ error: "Not found" }, 404);
@@ -772,22 +777,24 @@ export class NoteRoom extends DurableObject<Env> {
     stub: DurableObjectStub<UserIndex>,
     url: string,
     init?: RequestInit,
-  ) {
+  ): Promise<Response | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const res = await stub.fetch(url, init);
-        if (res.ok) return;
+        if (res.ok) return res;
       } catch (err) {
         if (attempt === 1) {
           console.error("UserIndex sync failed after retry:", url, err);
         }
       }
     }
+    return null;
   }
 
-  private async syncUserIndexes(removedEmails: string[] = []) {
-    if (!this.meta) return;
+  private async syncUserIndexes(removedEmails: string[] = []): Promise<Record<string, number>> {
+    if (!this.meta) return {};
     this.lastIndexSyncAt = Date.now();
+    const revs: Record<string, number> = {};
     const tasks: Promise<unknown>[] = [];
     if (!this.meta.deleted) {
       for (const email of Object.keys(this.meta.members)) {
@@ -799,6 +806,10 @@ export class NoteRoom extends DurableObject<Env> {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(summary),
+          }).then(async (res) => {
+            if (!res) return;
+            const data = (await res.json().catch(() => null)) as { rev?: number } | null;
+            if (data && typeof data.rev === "number") revs[email] = data.rev;
           }),
         );
       }
@@ -812,6 +823,7 @@ export class NoteRoom extends DurableObject<Env> {
       );
     }
     await Promise.allSettled(tasks);
+    return revs;
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
@@ -1045,8 +1057,14 @@ export class NoteRoom extends DurableObject<Env> {
         this.room = this.createSyncRoom(noteId);
         await this.ctx.storage.put("meta", this.meta);
       });
-      await this.syncUserIndexes();
-      return json(this.summaryFor(viewerEmail), 201);
+      const revs = await this.syncUserIndexes();
+      const summary = this.summaryFor(viewerEmail);
+      return json(
+        summary && typeof revs[viewerEmail] === "number"
+          ? { ...summary, indexRev: revs[viewerEmail] }
+          : summary,
+        201,
+      );
     }
 
     if (!this.meta || this.meta.deleted || !this.room) {

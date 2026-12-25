@@ -300,7 +300,8 @@ export function App() {
   const notesRef = useRef<NoteSummary[]>([]);
   const selectedIdRef = useRef<string | null>(null);
   const knownLiveNotesRef = useRef<Map<string, string>>(new Map());
-  const pendingCreatedNotesRef = useRef<Map<string, NoteSummary>>(new Map());
+  const latestIndexRevRef = useRef(-1);
+  const confirmingRemovalRef = useRef<Set<string>>(new Set());
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
   const storageWarningDismissedRef = useRef(false);
@@ -502,6 +503,31 @@ export function App() {
   );
 
   /**
+   * Confirm with `NoteRoom` (source of truth for ACL and existence) that access truly
+   * ended (`403`) or the note was deleted (`404`) BEFORE destroying any stored snapshot
+   * on a sidebar diff — protecting authorized offline edits against out-of-order lists.
+   */
+  const confirmAndRescueRemovedNote = useCallback(
+    (noteId: string, titleHint?: string) => {
+      if (!email || confirmingRemovalRef.current.has(noteId)) return;
+      confirmingRemovalRef.current.add(noteId);
+      fetch(`/api/notes/${encodeURIComponent(noteId)}`, { credentials: "same-origin" })
+        .then((res) => {
+          if (res.status !== 403 && res.status !== 404) return;
+          if (notesRef.current.some((n) => n.id === noteId)) return;
+          rescueAndClearRemovedNote(noteId, titleHint);
+        })
+        .catch(() => {
+          // Transient network failure — keep stored snapshot intact until confirmed.
+        })
+        .finally(() => {
+          confirmingRemovalRef.current.delete(noteId);
+        });
+    },
+    [email, rescueAndClearRemovedNote],
+  );
+
+  /**
    * Apply a remote SyncClient update while preserving the user's textarea caret via
    * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
    * Restores synchronously in `useLayoutEffect([docText])` only when visible text
@@ -581,7 +607,8 @@ export function App() {
   // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
   useEffect(() => {
     knownLiveNotesRef.current.clear();
-    pendingCreatedNotesRef.current.clear();
+    latestIndexRevRef.current = -1;
+    confirmingRemovalRef.current.clear();
     if (!email) {
       setNotes([]);
       setNotesLoaded(false);
@@ -594,33 +621,31 @@ export function App() {
     let retryTimer: number | null = null;
     let hasLiveIndexUpdate = false;
 
-    const applyIncomingNotes = (rawList: NoteSummary[], authoritative: boolean) => {
+    const applyIncomingNotes = (
+      list: NoteSummary[],
+      rev: number | undefined,
+      authoritative: boolean,
+    ) => {
+      // Ignore any HTTP or WebSocket snapshot strictly older than what we already observed
+      if (typeof rev === "number" && rev < latestIndexRevRef.current) {
+        return;
+      }
+      if (typeof rev === "number") {
+        latestIndexRevRef.current = rev;
+      }
       if (authoritative) {
         hasLiveIndexUpdate = true;
-      }
-      const rawIds = new Set(rawList.map((n) => n.id));
-      if (authoritative) {
-        for (const id of rawIds) {
-          pendingCreatedNotesRef.current.delete(id);
-        }
-      }
-
-      // Preserve any locally-created note whose HTTP 201 landed ahead of an earlier frame
-      const list: NoteSummary[] = [...rawList];
-      for (const [id, created] of pendingCreatedNotesRef.current) {
-        if (!rawIds.has(id)) {
-          list.unshift(created);
-        }
       }
       const listIds = new Set(list.map((n) => n.id));
 
       if (authoritative) {
-        // Rescue author drafts and clear stored snapshots for EVERY note removed from
-        // the authoritative live sidebar list, independently of which note is selected!
-        const removed = new Map<string, string | undefined>();
+        // Identify every note omitted from the authoritative live sidebar list (including
+        // any persisted snapshots/preflight drafts in sessionStorage) and confirm removal
+        // with NoteRoom (403/404) BEFORE destroying any stored snapshot.
+        const omitted = new Map<string, string | undefined>();
         for (const [id, title] of knownLiveNotesRef.current) {
           if (!listIds.has(id)) {
-            removed.set(id, title);
+            omitted.set(id, title);
           }
         }
         const suffix = `_${email}`;
@@ -636,17 +661,17 @@ export function App() {
             } else if (key.startsWith(preflightPrefix)) {
               storedNoteId = key.slice(preflightPrefix.length, key.length - suffix.length);
             }
-            if (storedNoteId && !listIds.has(storedNoteId) && !removed.has(storedNoteId)) {
+            if (storedNoteId && !listIds.has(storedNoteId) && !omitted.has(storedNoteId)) {
               const titleHint = notesRef.current.find((n) => n.id === storedNoteId)?.title;
-              removed.set(storedNoteId, titleHint);
+              omitted.set(storedNoteId, titleHint);
             }
           }
         } catch {
           // ignore
         }
 
-        for (const [removedId, titleHint] of removed) {
-          rescueAndClearRemovedNote(removedId, titleHint);
+        for (const [removedId, titleHint] of omitted) {
+          confirmAndRescueRemovedNote(removedId, titleHint);
         }
 
         knownLiveNotesRef.current = new Map(list.map((n) => [n.id, n.title]));
@@ -669,10 +694,10 @@ export function App() {
     };
 
     // Initial HTTP fetch for instant first paint — never authoritative for removals, and
-    // completely ignored if a live UserIndex WS frame has already arrived.
-    apiJson<{ notes: NoteSummary[] }>("/api/notes")
+    // completely ignored if a live UserIndex WS frame has already arrived (or has newer rev).
+    apiJson<{ notes: NoteSummary[]; rev?: number }>("/api/notes")
       .then((res) => {
-        if (!closed && !hasLiveIndexUpdate) applyIncomingNotes(res.notes, false);
+        if (!closed && !hasLiveIndexUpdate) applyIncomingNotes(res.notes, res.rev, false);
       })
       .catch(() => {});
 
@@ -682,7 +707,7 @@ export function App() {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as IndexServerMessage;
-          if (msg.type === "notes") applyIncomingNotes(msg.notes, true);
+          if (msg.type === "notes") applyIncomingNotes(msg.notes, msg.rev, true);
         } catch {
           // ignore
         }
@@ -701,7 +726,7 @@ export function App() {
       if (retryTimer) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [email, rescueAndClearRemovedNote]);
+  }, [confirmAndRescueRemovedNote, email]);
 
   // ── Load local SyncClient snapshot synchronously before paint (no Web Locks needed!) ──
   useLayoutEffect(() => {
@@ -1252,14 +1277,28 @@ export function App() {
 
   const handleCreateNote = async () => {
     try {
-      const created = await apiJson<NoteSummary>("/api/notes", {
+      const created = await apiJson<NoteSummary & { indexRev?: number }>("/api/notes", {
         method: "POST",
         body: JSON.stringify({ title: "Untitled" }),
       });
-      pendingCreatedNotesRef.current.set(created.id, created);
-      setNotes((prev) => [created, ...prev.filter((n) => n.id !== created.id)]);
+      const { indexRev, ...summary } = created;
+      if (typeof indexRev === "number" && indexRev < latestIndexRevRef.current) {
+        // A strictly newer UserIndex snapshot already landed: select the note only if
+        // that newer snapshot still includes it (never resurrect a note deleted elsewhere).
+        if (notesRef.current.some((n) => n.id === summary.id)) {
+          setSelectedId(summary.id);
+          setPreviewMode(false);
+          setNotice(null);
+          if (isMobileViewport()) setSidebarOpen(false);
+        }
+        return;
+      }
+      if (typeof indexRev === "number") {
+        latestIndexRevRef.current = indexRev;
+      }
+      setNotes((prev) => [summary, ...prev.filter((n) => n.id !== summary.id)]);
       setNotesLoaded(true);
-      setSelectedId(created.id);
+      setSelectedId(summary.id);
       setPreviewMode(false);
       setNotice(null);
       if (isMobileViewport()) setSidebarOpen(false);
@@ -1910,7 +1949,6 @@ export function App() {
                   className="ghost-text-btn danger"
                   onClick={async () => {
                     try {
-                      pendingCreatedNotesRef.current.delete(activeNote.id);
                       await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}`, {
                         method: "DELETE",
                       });

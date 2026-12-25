@@ -64,6 +64,7 @@ export type ServerRoomMessage =
 export type IndexServerMessage = {
   type: "notes";
   notes: NoteSummary[];
+  rev?: number;
 };
 
 export function isValidEmail(raw: string): boolean {
