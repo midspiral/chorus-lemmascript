@@ -18,6 +18,7 @@
  *  10. Newly created note deleted by another client disappears cleanly from the creator's sidebar
  *  11. Full sessionStorage + 4,906-char offline draft + revocation preserves ALL 4,906 characters across sidebar switch
  *  12. Revoke -> delay 403 -> restore -> append 5 chars -> switch -> revoke again recovers ALL 11 chars once
+ *  13. Pre-v5 `chorus_room_v2_*` sessionStorage reload offers one-time author-only recovery without replaying provisional IDs
  */
 
 import assert from "node:assert/strict";
@@ -1115,6 +1116,83 @@ try {
       timeout: 5_000,
     });
     console.log("ok   chorus browser test 12: delayed 403 after restore preserved all 11 draft characters once");
+  }
+
+  // ── Test 13 (Wave 3): Pre-v5 `chorus_room_v2_*` reload offers one-time author-only recovery without replaying provisional IDs ──
+  {
+    const upgradeNote = await createAndShareNote(pageA, "Upgrade Recovery Note", null);
+    const legacyKey = `chorus_room_v2_${upgradeNote.id}_alice@example.com`;
+    const legacyPayload = JSON.stringify({
+      version: 3,
+      ownerTabId: "legacy-tab-1",
+      committedOps: [
+        {
+          tag: "insert",
+          id: { replica: 2, counter: 1 },
+          parent: { replica: 0, counter: 0 },
+          side: "right",
+          value: "S",
+        },
+        {
+          tag: "insert",
+          id: { replica: 2, counter: 2 },
+          parent: { replica: 2, counter: 1 },
+          side: "right",
+          value: "E",
+        },
+      ],
+      unsyncedOps: [
+        {
+          tag: "insert",
+          id: { replica: 999999999, counter: 1 },
+          parent: { replica: 2, counter: 2 },
+          side: "right",
+          value: "O",
+        },
+        {
+          tag: "insert",
+          id: { replica: 999999999, counter: 2 },
+          parent: { replica: 999999999, counter: 1 },
+          side: "right",
+          value: "K",
+        },
+      ],
+    });
+
+    await ctxA.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+    await pageA.evaluate(
+      ({ k, val }) => sessionStorage.setItem(k, val),
+      { k: legacyKey, val: legacyPayload },
+    );
+
+    // Reload tab onto the upgraded v5 app -> MUST recover ONLY "OK" (never "SE" committed body, never upload provisional 999999999!)
+    await pageA.reload();
+    const legacyBanner = pageA.locator('[data-testid="legacy-upgrade-draft-banner"]').first();
+    await legacyBanner.waitFor({ state: "visible", timeout: 10_000 });
+    await legacyBanner.getByRole("button", { name: "Copy unsaved text" }).click();
+    await legacyBanner.getByRole("button", { name: "Copied!" }).waitFor({
+      state: "visible",
+      timeout: 5_000,
+    });
+    const copied = await pageA.evaluate(() => navigator.clipboard.readText());
+    assert.equal(copied, "OK", "Must recover ONLY the unsynced author text from pre-v5 snapshot");
+
+    // Old `chorus_room_v2_*` key must be deleted immediately and server note must NOT have replayed provisional ops!
+    const oldKeyAfter = await pageA.evaluate((k) => sessionStorage.getItem(k), legacyKey);
+    assert.equal(oldKeyAfter, null, "Obsolete chorus_room_v2_* key must be removed after extraction");
+    const serverState = await pageA.evaluate(async (noteId) => {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+      return await res.json();
+    }, upgradeNote.id);
+    assert.equal(serverState.text, "", "Legacy provisional IDs must NEVER be blindly replayed to the server");
+
+    // Dismiss clears the one-time banner permanently across reload
+    await legacyBanner.getByRole("button", { name: "Dismiss" }).click();
+    await legacyBanner.waitFor({ state: "hidden", timeout: 5_000 });
+    await pageA.reload();
+    await pageA.locator(".rail").waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await pageA.locator('[data-testid="legacy-upgrade-draft-banner"]').count(), 0);
+    console.log("ok   chorus browser test 13: pre-v5 sessionStorage offered one-time author-only recovery without replaying provisional IDs");
   }
 
   await ctxA.close();
