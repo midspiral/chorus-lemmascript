@@ -3,6 +3,7 @@ import {
   chunkOps,
   FugueDoc,
   parseCursorAnchor,
+  parseFugueOps,
   SyncRoom,
   type CursorAnchor,
   type FugueOp,
@@ -596,11 +597,14 @@ export class NoteRoom extends DurableObject<Env> {
               .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
               .toArray();
             for (const row of batchRows) {
-              const parsed = JSON.parse(String(row.ops_json)) as unknown;
-              if (!Array.isArray(parsed)) {
+              const parsed = parseFugueOps(JSON.parse(String(row.ops_json)), {
+                maxOps: 500_000,
+                allowLegacySurrogate: true,
+              });
+              if (!parsed) {
                 throw new Error("Corrupt fugue_batches row in SQLite storage");
               }
-              if (parsed.length > 0) batches.push(parsed as FugueOp[]);
+              if (parsed.length > 0) batches.push(parsed);
             }
             const ownerRows = this.ctx.storage.sql
               .exec("SELECT replica_id, owner_email FROM replica_owners")
@@ -620,14 +624,21 @@ export class NoteRoom extends DurableObject<Env> {
                   `Legacy note snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
                 );
               }
-              const legacyOps = legacyDoc.getOpLog();
+              const legacyOps = parseFugueOps(legacyDoc.getOpLog(), {
+                maxOps: 500_000,
+                allowLegacySurrogate: true,
+              });
+              if (!legacyOps) throw new Error("Corrupt operation in legacy note snapshot");
               let opsToWrite: FugueOp[] = [];
               if (batches.length === 0) {
                 opsToWrite = legacyOps;
               } else if (legacyOps.length > 0) {
                 // Recovery if a previous migration committed SQLite rows but crashed before deleting "doc"
                 const existingRoom = this.createSyncRoom(savedMeta.id, batches, owners);
-                opsToWrite = legacyDoc.exportDelta(existingRoom.getDoc().getSyncState());
+                // Check shared insert IDs before discarding the KV copy.
+                const checked = existingRoom.getDoc().applyBatchChecked(legacyOps);
+                if (!checked.ok) throw new Error("Legacy note conflicts with stored operations");
+                opsToWrite = checked.applied;
               }
 
               const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches;

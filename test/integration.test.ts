@@ -1130,15 +1130,16 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
           const url = new URL(request.url);
           if (request.method === "GET" && url.pathname === "/inspect") {
             const doc = await this.ctx.storage.get("doc");
-            let batchCount = 0;
-            try {
-              batchCount = this.ctx.storage.sql
-                .exec("SELECT COUNT(*) AS cnt FROM fugue_batches")
-                .toArray()[0].cnt;
-            } catch {}
-            return Response.json({ hasDoc: doc !== undefined, doc: doc ?? null, batchCount });
+            const batches = this.ctx.storage.sql
+              .exec("SELECT ops_json FROM fugue_batches ORDER BY seq")
+              .toArray().map((row) => row.ops_json);
+            return Response.json({ hasDoc: doc !== undefined, doc: doc ?? null, batchCount: batches.length, batches });
           }
           const body = await request.json();
+          if (body.batch) {
+            this.ctx.storage.sql.exec("CREATE TABLE fugue_batches (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)");
+            this.ctx.storage.sql.exec("INSERT INTO fugue_batches (ops_json) VALUES (?)", body.batch);
+          }
           await this.ctx.storage.put({ meta: body.meta, doc: body.doc });
           return new Response("ok");
         }
@@ -1234,6 +1235,24 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       }),
     });
     assert.equal(seedOrphan.status, 200);
+
+    // The first insert is (2, 1) in both stores, but KV says "L" and SQLite says "X".
+    const conflictingBatch = JSON.stringify(new FugueDoc(2).insert(0, "X"));
+    const seedConflict = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=nconflict1", {
+      method: "POST",
+      body: JSON.stringify({
+        meta: {
+          id: "nconflict1",
+          title: "Conflicting Legacy Note",
+          members: { "alice@example.com": "owner" },
+          updatedAt: Date.now(),
+          deleted: false,
+        },
+        doc: legacySavedDoc,
+        batch: conflictingBatch,
+      }),
+    });
+    assert.equal(seedConflict.status, 200);
     await seederMf.dispose();
 
     // 2. Boot the REAL upgraded production worker against the exact same DO persistence directory!
@@ -1319,6 +1338,7 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       headers: { Upgrade: "websocket", Cookie: jar.header() },
     });
     assert.equal(orphanWs.status, 500);
+    const conflictStatus = (await api("/api/notes/nconflict1")).status;
 
     // Restart prod worker again -> migrated note persists in SQLite fugue_batches & corrupt/orphan stay 500!
     await mf.dispose();
@@ -1333,6 +1353,7 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
 
     const orphanAfterRestart = await api("/api/notes/norphan1");
     assert.equal(orphanAfterRestart.status, 500);
+    const conflictAfterRestart = (await api("/api/notes/nconflict1")).status;
 
     await mf.dispose();
 
@@ -1364,7 +1385,15 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
     ).json()) as { hasDoc: boolean; doc: string | null; batchCount: number };
     assert.equal(inspLegacy.hasDoc, false, "KV 'doc' should be deleted after clean migration");
     assert.ok(inspLegacy.batchCount >= 1);
+
+    const conflict = (await (
+      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=nconflict1")
+    ).json()) as { doc: string | null; batches: string[] };
     await inspectorMf.dispose();
+    assert.equal(conflictStatus, 500, "A conflicting insert must block migration");
+    assert.equal(conflictAfterRestart, 500);
+    assert.equal(conflict.doc, legacySavedDoc);
+    assert.deepEqual(conflict.batches, [conflictingBatch]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
