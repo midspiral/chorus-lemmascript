@@ -319,7 +319,9 @@ export function App() {
   const [online, setOnline] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
   const [peers, setPeers] = useState<PresencePeer[]>([]);
-  const [shareOpen, setShareOpen] = useState(false);
+  const [shareNoteId, setShareNoteId] = useState<string | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("editor");
   const [shareMsg, setShareMsg] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
@@ -357,6 +359,7 @@ export function App() {
   const chunkInFlightRef = useRef(false);
   const notesRef = useRef<NoteSummary[]>([]);
   const selectedIdRef = useRef<string | null>(null);
+  const hasInitializedSelectionRef = useRef(false);
   const knownLiveNotesRef = useRef<Map<string, string>>(new Map());
   const latestIndexRevRef = useRef(-1);
   const confirmingRemovalRef = useRef<Map<string, symbol>>(new Map());
@@ -791,9 +794,13 @@ export function App() {
   useEffect(() => {
     knownLiveNotesRef.current.clear();
     latestIndexRevRef.current = -1;
+    hasInitializedSelectionRef.current = false;
     confirmingRemovalRef.current.clear();
     pendingRemovalClientsRef.current.clear();
     inMemoryFallbackRef.current.clear();
+    setShareNoteId(null);
+    setConfirmDeleteNoteId(null);
+    setShareBusy(false);
     if (!email) {
       setNotes([]);
       setNotesLoaded(false);
@@ -892,9 +899,14 @@ export function App() {
         }),
       );
       setNotesLoaded(true);
+      const isInitialSelection = !hasInitializedSelectionRef.current;
+      hasInitializedSelectionRef.current = true;
       setSelectedId((prev) => {
         if (prev && listIds.has(prev)) return prev;
-        return list[0]?.id ?? null;
+        // Never silently jump to another note when an open note is revoked or deleted —
+        // otherwise keystrokes in flight spill into a different note!
+        if (prev !== null) return null;
+        return isInitialSelection ? (list[0]?.id ?? null) : null;
       });
     };
 
@@ -1095,6 +1107,7 @@ export function App() {
         setWsConnected(false);
         setNotice({ kind: "denied", text: reason });
         rescueAndClearRemovedNote(noteId);
+        setSelectedId((prev) => (prev === noteId ? null : prev));
         ws.close();
       };
 
@@ -1182,6 +1195,7 @@ export function App() {
           stopReconnect = true;
           resetOutboundQueue();
           rescueAndClearRemovedNote(noteId);
+          setSelectedId((prev) => (prev === noteId ? null : prev));
           setNotice({ kind: "denied", text: "This note was deleted." });
           ws.close();
           return;
@@ -1325,6 +1339,15 @@ export function App() {
     ws.send(JSON.stringify(msg));
   };
 
+  // Auto-close the Share modal if the pinned note disappears (e.g. deleted by a co-owner)
+  useEffect(() => {
+    if (shareNoteId && !notes.some((n) => n.id === shareNoteId)) {
+      setShareNoteId(null);
+      setConfirmDeleteNoteId(null);
+      setShareBusy(false);
+    }
+  }, [notes, shareNoteId]);
+
   if (!authReady) return null;
 
   // ── Email OTP Sign-In ─────────────────────────────────────────────────────
@@ -1461,11 +1484,12 @@ export function App() {
   }
 
   const activeNote = notes.find((n) => n.id === selectedId) ?? null;
+  const shareNote = shareNoteId ? (notes.find((n) => n.id === shareNoteId) ?? null) : null;
   const filteredNotes = notes.filter((n) =>
     n.title.toLowerCase().includes(search.trim().toLowerCase()),
   );
   const isViewer = activeNote?.myRole === "viewer";
-  const isOwner = activeNote?.myRole === "owner";
+  const shareIsOwner = shareNote?.myRole === "owner";
 
   // Unique remote live peers for header presence stack
   const liveRemotePeers = peers.filter(
@@ -1508,6 +1532,7 @@ export function App() {
       }
       setNotes((prev) => [summary, ...prev.filter((n) => n.id !== summary.id)]);
       setNotesLoaded(true);
+      hasInitializedSelectionRef.current = true;
       setSelectedId(summary.id);
       setPreviewMode(false);
       setNotice(null);
@@ -1672,7 +1697,8 @@ export function App() {
                   className="pill-btn"
                   onClick={() => {
                     setShareMsg(null);
-                    setShareOpen(true);
+                    setConfirmDeleteNoteId(null);
+                    setShareNoteId(activeNote.id);
                   }}
                 >
                   Share
@@ -1870,6 +1896,7 @@ export function App() {
             {activeNote ? (
               <>
                 <input
+                  key={activeNote.id}
                   className="paper-title"
                   value={activeNote.title}
                   readOnly={isViewer}
@@ -1910,6 +1937,7 @@ export function App() {
                   <MarkdownPreview text={docText} />
                 ) : (
                   <textarea
+                    key={activeNote.id}
                     ref={textareaRef}
                     className="paper-body"
                     value={composingText ?? docText}
@@ -2023,10 +2051,11 @@ export function App() {
               </>
             ) : notesLoaded ? (
               <div className="empty-paper">
-                <h2>Write Together</h2>
+                <h2>{notes.length > 0 ? "Select a note" : "Write Together"}</h2>
                 <p>
-                  Create a note and invite collaborators by email. Edits merge in real time with
-                  Fugue CRDT, even across offline sessions. Backed by LemmaScript and Cloudflare.
+                  {notes.length > 0
+                    ? "Choose a note from the sidebar, or create a new one."
+                    : "Create a note and invite collaborators by email. Edits merge in real time with Fugue CRDT, even across offline sessions. Backed by LemmaScript and Cloudflare."}
                 </p>
                 <button
                   className="primary-btn"
@@ -2070,13 +2099,25 @@ export function App() {
         )}
       </main>
 
-      {/* ── Share by Email Modal ────────────────────────────────────────── */}
-      {shareOpen && activeNote && (
-        <div className="modal-backdrop" onClick={() => setShareOpen(false)}>
+      {/* ── Share by Email Modal (pinned strictly to shareNoteId) ───────── */}
+      {shareNote && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setShareNoteId(null);
+            setConfirmDeleteNoteId(null);
+          }}
+        >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>Share &ldquo;{activeNote.title || "Untitled"}&rdquo;</h3>
-              <button className="ghost-text-btn" onClick={() => setShareOpen(false)}>
+              <h3>Share &ldquo;{shareNote.title || "Untitled"}&rdquo;</h3>
+              <button
+                className="ghost-text-btn"
+                onClick={() => {
+                  setShareNoteId(null);
+                  setConfirmDeleteNoteId(null);
+                }}
+              >
                 Done
               </button>
             </div>
@@ -2091,7 +2132,7 @@ export function App() {
             )}
 
             <div className="member-list">
-              {activeNote.members.map((m) => (
+              {shareNote.members.map((m) => (
                 <div className="member-row" key={m.email}>
                   <span className="member-email" title={m.email}>
                     {m.email}
@@ -2101,13 +2142,16 @@ export function App() {
                     <select
                       className="role-select"
                       value={m.role}
-                      disabled={!isOwner}
+                      disabled={!shareIsOwner || shareBusy}
                       onChange={async (e) => {
+                        if (shareBusy) return;
+                        const targetNoteId = shareNote.id;
                         const nextRole = e.target.value as Role;
                         setShareMsg(null);
+                        setShareBusy(true);
                         try {
                           await apiJson(
-                            `/api/notes/${encodeURIComponent(activeNote.id)}/members`,
+                            `/api/notes/${encodeURIComponent(targetNoteId)}/members`,
                             {
                               method: "POST",
                               body: JSON.stringify({ email: m.email, role: nextRole }),
@@ -2118,6 +2162,8 @@ export function App() {
                             kind: "denied",
                             text: err instanceof Error ? err.message : String(err),
                           });
+                        } finally {
+                          setShareBusy(false);
                         }
                       }}
                     >
@@ -2125,14 +2171,18 @@ export function App() {
                       <option value="editor">Editor</option>
                       <option value="viewer">Viewer</option>
                     </select>
-                    {isOwner && (
+                    {shareIsOwner && (
                       <button
                         className="ghost-text-btn danger"
+                        disabled={shareBusy}
                         onClick={async () => {
+                          if (shareBusy) return;
+                          const targetNoteId = shareNote.id;
                           setShareMsg(null);
+                          setShareBusy(true);
                           try {
                             await apiJson(
-                              `/api/notes/${encodeURIComponent(activeNote.id)}/members/${encodeURIComponent(m.email)}`,
+                              `/api/notes/${encodeURIComponent(targetNoteId)}/members/${encodeURIComponent(m.email)}`,
                               { method: "DELETE" },
                             );
                           } catch (err) {
@@ -2140,6 +2190,8 @@ export function App() {
                               kind: "denied",
                               text: err instanceof Error ? err.message : String(err),
                             });
+                          } finally {
+                            setShareBusy(false);
                           }
                         }}
                       >
@@ -2151,19 +2203,22 @@ export function App() {
               ))}
             </div>
 
-            {isOwner && (
+            {shareIsOwner && (
               <form
                 className="invite-form"
                 onSubmit={async (e) => {
                   e.preventDefault();
+                  if (shareBusy) return;
+                  const targetNoteId = shareNote.id;
                   setShareMsg(null);
                   const target = inviteEmail.trim().toLowerCase();
                   if (!isValidEmail(target)) {
                     setShareMsg({ kind: "denied", text: "Please enter a valid email address." });
                     return;
                   }
+                  setShareBusy(true);
                   try {
-                    await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}/members`, {
+                    await apiJson(`/api/notes/${encodeURIComponent(targetNoteId)}/members`, {
                       method: "POST",
                       body: JSON.stringify({ email: target, role: inviteRole }),
                     });
@@ -2174,6 +2229,8 @@ export function App() {
                       kind: "denied",
                       text: err instanceof Error ? err.message : String(err),
                     });
+                  } finally {
+                    setShareBusy(false);
                   }
                 }}
               >
@@ -2182,11 +2239,13 @@ export function App() {
                   style={{ flex: 1, padding: "8px 11px", fontSize: 13 }}
                   type="email"
                   placeholder="name@domain.com"
+                  disabled={shareBusy}
                   value={inviteEmail}
                   onChange={(e) => setInviteEmail(e.target.value)}
                 />
                 <select
                   className="role-select"
+                  disabled={shareBusy}
                   value={inviteRole}
                   onChange={(e) => setInviteRole(e.target.value as Role)}
                 >
@@ -2197,6 +2256,7 @@ export function App() {
                 <button
                   className="primary-btn"
                   type="submit"
+                  disabled={shareBusy}
                   style={{ padding: "8px 14px", fontSize: 13 }}
                 >
                   Invite
@@ -2204,27 +2264,55 @@ export function App() {
               </form>
             )}
 
-            {isOwner && (
+            {shareIsOwner && (
               <div className="modal-danger">
                 <span>Delete this note</span>
-                <button
-                  className="ghost-text-btn danger"
-                  onClick={async () => {
-                    try {
-                      await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}`, {
-                        method: "DELETE",
-                      });
-                      setShareOpen(false);
-                    } catch (err) {
-                      setShareMsg({
-                        kind: "denied",
-                        text: err instanceof Error ? err.message : String(err),
-                      });
-                    }
-                  }}
-                >
-                  Delete
-                </button>
+                {confirmDeleteNoteId === shareNote.id ? (
+                  <div className="header-group">
+                    <button
+                      className="ghost-text-btn"
+                      disabled={shareBusy}
+                      onClick={() => setConfirmDeleteNoteId(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="ghost-text-btn danger"
+                      disabled={shareBusy}
+                      onClick={async () => {
+                        if (shareBusy) return;
+                        const targetNoteId = shareNote.id;
+                        setShareMsg(null);
+                        setShareBusy(true);
+                        try {
+                          await apiJson(`/api/notes/${encodeURIComponent(targetNoteId)}`, {
+                            method: "DELETE",
+                          });
+                          setShareNoteId((prev) => (prev === targetNoteId ? null : prev));
+                          setConfirmDeleteNoteId(null);
+                          setSelectedId((prev) => (prev === targetNoteId ? null : prev));
+                        } catch (err) {
+                          setShareMsg({
+                            kind: "denied",
+                            text: err instanceof Error ? err.message : String(err),
+                          });
+                        } finally {
+                          setShareBusy(false);
+                        }
+                      }}
+                    >
+                      {shareBusy ? "Deleting…" : "Confirm delete"}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    className="ghost-text-btn danger"
+                    disabled={shareBusy}
+                    onClick={() => setConfirmDeleteNoteId(shareNote.id)}
+                  >
+                    Delete
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -903,11 +903,7 @@ export class NoteRoom extends DurableObject<Env> {
     this.room.connect(att.sid, { email: att.email, role: myRole });
 
     if (raw.length > MAX_BYTES) {
-      this.sendWs(ws, {
-        type: "rejected",
-        reason: "Message exceeds maximum payload size.",
-        fullOps: this.room.getOpLog(),
-      });
+      this.sendWs(ws, this.room.rejectSession(att.sid, "Message exceeds maximum payload size."));
       return;
     }
 

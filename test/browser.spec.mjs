@@ -373,14 +373,14 @@ try {
     }, sharedNote.id);
     assert.equal(revokeStatus, 200);
 
-    // Wait for sidebar to remove "Revoke Recovery Note" and switch Bob back to "Bob Fallback Note"
+    // Wait for sidebar to remove "Revoke Recovery Note" and close active editor (NEVER auto-switch into another note!)
     await pageB.waitForFunction(
-      () => document.querySelector("input.paper-title")?.value === "Bob Fallback Note",
+      () => document.querySelector("textarea.paper-body") === null,
       undefined,
       { timeout: 10_000 },
     );
 
-    // Revoked draft recovery banner MUST still be visible on Bob's switched note!
+    // Revoked draft recovery banner MUST still be visible in the unselected state!
     const revBanner = pageB.locator('[data-testid="revoked-draft-banner"]');
     await revBanner.waitFor({ state: "visible", timeout: 5_000 });
 
@@ -985,7 +985,8 @@ try {
       state: "hidden",
       timeout: 5_000,
     });
-    // Restore Bob back to Online for subsequent tests
+    // Restore Bob back to Online for subsequent tests (re-select a note first since forced removal selects nothing)
+    await pageB.locator(".doc-row", { hasText: "Bob Fallback Note" }).first().click();
     await pageB.locator('button[title*="Offline"]').click();
     await pageB.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
     console.log("ok   chorus browser test 11: full sessionStorage + revocation preserved ALL 4,906 draft characters");
@@ -1115,6 +1116,9 @@ try {
       state: "hidden",
       timeout: 5_000,
     });
+    // Restore Bob back to Online for subsequent tests
+    await pageB.locator('button[title*="Offline"]').click();
+    await pageB.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
     console.log("ok   chorus browser test 12: delayed 403 after restore preserved all 11 draft characters once");
   }
 
@@ -1193,6 +1197,153 @@ try {
     await pageA.locator(".rail").waitFor({ state: "visible", timeout: 10_000 });
     assert.equal(await pageA.locator('[data-testid="legacy-upgrade-draft-banner"]').count(), 0);
     console.log("ok   chorus browser test 13: pre-v5 sessionStorage offered one-time author-only recovery without replaying provisional IDs");
+  }
+
+  // ── Test 14 (Batch A #1): Markdown preview with #, #tag, #### heading never hangs tab (including live peer edit) ──
+  {
+    const mdNote = await createAndShareNote(pageA, "Markdown Preview Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Markdown Preview Note");
+
+    // Bob switches to Markdown Preview while Alice starts typing "#", "#tag", "#### Deep", and "# Real Heading"
+    await pageB.locator('button[title="Preview Markdown"]').click();
+    await pageB.locator(".paper-empty, .paper-preview").first().waitFor({ state: "visible", timeout: 5_000 });
+
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("#\n#tag\n#### Deep\n# Real Heading");
+
+    // Bob's preview MUST render cleanly without hanging the main thread!
+    await pageB.waitForFunction(
+      () => {
+        const preview = document.querySelector(".paper-preview");
+        if (!preview) return false;
+        const text = preview.textContent ?? "";
+        const h1 = preview.querySelector("h1")?.textContent ?? "";
+        return text.includes("#tag") && text.includes("#### Deep") && h1 === "Real Heading";
+      },
+      undefined,
+      { timeout: 10_000 },
+    );
+    // Switch Bob back to Edit mode so subsequent tests start cleanly in edit mode
+    await pageB.locator('button[title="Edit"]').click();
+    await pageB.locator("textarea.paper-body").waitFor({ state: "visible", timeout: 5_000 });
+    console.log("ok   chorus browser test 14: markdown preview renders #, #tag, and #### without hanging tab");
+  }
+
+  // ── Test 15 (Batch A #2): Forced removal mid-typing NEVER leaks keystrokes into another note ──
+  {
+    const leakTarget = await createAndShareNote(pageB, "Other Shared Note", "alice@example.com");
+    const privateNote = await createAndShareNote(pageA, "Revoke Mid-Type Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Revoke Mid-Type Note");
+
+    const taB = pageB.locator("textarea.paper-body");
+    await taB.focus();
+    await pageB.keyboard.type("my secret ");
+
+    // Alice revokes Bob's access while Bob keeps typing!
+    const revokePromise = pageA.evaluate(async (noteId) => {
+      const res = await fetch(
+        `/api/notes/${encodeURIComponent(noteId)}/members/${encodeURIComponent("bob@example.com")}`,
+        { method: "DELETE" },
+      );
+      return res.status;
+    }, privateNote.id);
+
+    await pageB.keyboard.type("confidential remark about carol", { delay: 15 });
+    assert.equal(await revokePromise, 200);
+
+    // Bob's active editor MUST close cleanly (no note selected!)
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body") === null,
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Verify ZERO characters leaked into Bob's other notes on the server!
+    const leakState = await pageB.evaluate(async (noteId) => {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+      return await res.json();
+    }, leakTarget.id);
+    assert.equal(
+      leakState.text,
+      "",
+      `Keystrokes leaked into another note after revocation: ${JSON.stringify(leakState.text)}`,
+    );
+
+    // Dismiss any revoked draft banner from the mid-typing revocation
+    const banners = pageB.locator('[data-testid="revoked-draft-banner"]');
+    while ((await banners.count()) > 0) {
+      await banners.first().getByRole("button", { name: "Dismiss" }).click();
+    }
+    console.log("ok   chorus browser test 15: forced removal mid-typing closes editor and leaks zero chars into other notes");
+  }
+
+  // ── Test 16 (Batch A #3): Share modal pinned to noteId prevents double-delete & co-owner retargeting ──
+  {
+    const keeper = await createAndShareNote(pageA, "Keep Safe Note", null);
+    const victim1 = await createAndShareNote(pageA, "Delete Once Note", null);
+
+    // Delay DELETE response slightly so UserIndex WS update arrives BEFORE HTTP DELETE resolves!
+    await pageA.route(
+      `**/api/notes/${victim1.id}`,
+      async (route) => {
+        if (route.request().method() === "DELETE") {
+          const response = await route.fetch();
+          await new Promise((r) => setTimeout(r, 120));
+          await route.fulfill({ response });
+          return;
+        }
+        await route.continue();
+      },
+      { times: 1 },
+    );
+
+    await openNoteInSidebar(pageA, "Delete Once Note");
+    await pageA.getByRole("button", { name: "Share", exact: true }).click();
+    const modal = pageA.locator(".modal-card");
+    await modal.waitFor({ state: "visible", timeout: 5_000 });
+
+    // Click Delete -> enters confirmation; rapidly click Confirm delete twice!
+    await modal.getByRole("button", { name: "Delete" }).click();
+    const confirmBtn = modal.getByRole("button", { name: "Confirm delete" });
+    await confirmBtn.waitFor({ state: "visible", timeout: 5_000 });
+    await confirmBtn.click();
+    await modal.locator(".modal-danger button.danger").click({ force: true, timeout: 500 }).catch(() => {});
+
+    await modal.waitFor({ state: "hidden", timeout: 10_000 });
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Keeper note MUST still exist!
+    const keeperStatus = await pageA.evaluate(async (noteId) => {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+      return res.status;
+    }, keeper.id);
+    assert.equal(keeperStatus, 200, "Double-clicking delete MUST NOT delete a second note!");
+
+    // Co-owner deletes note while Alice has Share modal open -> modal MUST close instead of retargeting!
+    const coOwned = await createAndShareNote(pageA, "Co-Owned Delete Note", "bob@example.com");
+    await pageA.evaluate(async (noteId) => {
+      await fetch(`/api/notes/${encodeURIComponent(noteId)}/members`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "bob@example.com", role: "owner" }),
+      });
+    }, coOwned.id);
+    await openNoteInSidebar(pageA, "Co-Owned Delete Note");
+    await pageA.getByRole("button", { name: "Share", exact: true }).click();
+    await modal.waitFor({ state: "visible", timeout: 5_000 });
+    assert.ok((await modal.locator("h3").textContent())?.includes("Co-Owned Delete Note"));
+
+    // Bob (co-owner) deletes the note while Alice's modal is open
+    const bobDelStatus = await pageB.evaluate(async (noteId) => {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, { method: "DELETE" });
+      return res.status;
+    }, coOwned.id);
+    assert.equal(bobDelStatus, 200);
+
+    // Alice's modal MUST close cleanly (never silently switch to Keep Safe Note!)
+    await modal.waitFor({ state: "hidden", timeout: 10_000 });
+    console.log("ok   chorus browser test 16: Share modal pinned to noteId prevents double-delete and co-owner retargeting");
   }
 
   await ctxA.close();

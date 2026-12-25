@@ -581,6 +581,18 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     >;
     assert.equal(orphanRej.reason, "non-causal or conflicting ops");
 
+    // Batch A #7: trailing op sent before a fresh `hello` is fenced by SyncRoom!
+    bobWs4.send({ type: "ops", ops: [orphanOp] });
+    const fencedRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    assert.equal(fencedRej.reason, "session awaiting resync after rejection");
+
+    // Fresh `hello` clears the session fence before testing cross-user spoofing
+    bobWs4.send(bobReloaded.createHelloMessage());
+    await bobWs4.nextWhere((m) => m.type === "welcome");
+
     // Cross-user spoofing: Bob forging an insert using Alice's 52-bit replicaId MUST be rejected!
     const spoofOp: FugueOp = {
       tag: "insert",
@@ -595,6 +607,10 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "rejected" }
     >;
     assert.equal(spoofRej.reason, "replica ownership mismatch");
+
+    // Fresh `hello` clears the session fence before testing batch-size rejection
+    bobWs4.send(bobReloaded.createHelloMessage());
+    await bobWs4.nextWhere((m) => m.type === "welcome");
 
     const hugeOps: FugueOp[] = Array.from({ length: 4001 }, (_, i) => ({
       tag: "insert" as const,
@@ -611,7 +627,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(hugeRej.reason, "batch size limit (4000 ops) exceeded");
 
     // Client handles rollback -> sends resyncHello on the SAME open socket -> stays synced!
-    const rb = bobReloaded.onRejected(orphanRej);
+    const rb = bobReloaded.onRejected(hugeRej);
     assert.equal(rb.ignored, false);
     assert.equal(bobReloaded.isConnected(), false);
     assert.equal(bobReloaded.isAwaitingResync(), true);

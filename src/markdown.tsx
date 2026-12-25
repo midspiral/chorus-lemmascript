@@ -100,17 +100,17 @@ export function MarkdownPreview({ text }: { text: string }) {
     }
 
     const paraLines: string[] = [];
-    while (
+    do {
+      paraLines.push(lines[i]);
+      i++;
+    } while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !lines[i].startsWith("#") &&
+      !/^#{1,3} /.test(lines[i]) &&
       !lines[i].startsWith("> ") &&
       !/^[-*] /.test(lines[i]) &&
       !lines[i].trim().startsWith("```")
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
+    );
     blocks.push(<p key={key++}>{renderInline(paraLines.join(" "))}</p>);
   }
 
