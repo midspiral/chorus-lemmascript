@@ -17,6 +17,7 @@
  *   9. Inverse sidebar race: delayed initial WS W1=[] followed by W2=[Note] after HTTP [Note] never wipes an offline deletion
  *  10. Newly created note deleted by another client disappears cleanly from the creator's sidebar
  *  11. Full sessionStorage + 4,906-char offline draft + revocation preserves ALL 4,906 characters across sidebar switch
+ *  12. Revoke -> delay 403 -> restore -> append 5 chars -> switch -> revoke again recovers ALL 11 chars once
  */
 
 import assert from "node:assert/strict";
@@ -983,7 +984,137 @@ try {
       state: "hidden",
       timeout: 5_000,
     });
+    // Restore Bob back to Online for subsequent tests
+    await pageB.locator('button[title*="Offline"]').click();
+    await pageB.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
     console.log("ok   chorus browser test 11: full sessionStorage + revocation preserved ALL 4,906 draft characters");
+  }
+
+  // ── Test 12 (Wave 1.3 follow-up P2): Delayed 403 from first revocation cannot discard newer draft after restore ──
+  {
+    const repeatedNote = await createAndShareNote(pageA, "Repeated Removal Note", "bob@example.com");
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("PUBLISHED");
+
+    await openNoteInSidebar(pageB, "Repeated Removal Note");
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "PUBLISHED",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Bob goes offline and writes a 6-char draft (" DRAFT")
+    await pageB.locator('button[title*="Live sync connected"]').click();
+    const taB = pageB.locator("textarea.paper-body");
+    await taB.focus();
+    await pageB.evaluate(() => {
+      const el = document.querySelector("textarea.paper-body");
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    await pageB.keyboard.insertText(" DRAFT");
+    assert.equal(await taB.inputValue(), "PUBLISHED DRAFT");
+
+    // Hold the first authentic HTTP 403 confirmation response
+    let releaseFirst403;
+    const first403Gate = new Promise((r) => {
+      releaseFirst403 = r;
+    });
+    let first403SeenResolve;
+    const first403Seen = new Promise((r) => {
+      first403SeenResolve = r;
+    });
+    await pageB.route(
+      `**\/api/notes/${repeatedNote.id}`,
+      async (route) => {
+        if (route.request().method() === "GET") {
+          const response = await route.fetch();
+          first403SeenResolve(response.status());
+          await first403Gate;
+          await route.fulfill({ response });
+          return;
+        }
+        await route.continue();
+      },
+      { times: 1 },
+    );
+
+    const revokeBob = async () => {
+      const status = await pageA.evaluate(async (noteId) => {
+        const res = await fetch(
+          `/api/notes/${encodeURIComponent(noteId)}/members/${encodeURIComponent("bob@example.com")}`,
+          { method: "DELETE" },
+        );
+        return res.status;
+      }, repeatedNote.id);
+      assert.equal(status, 200);
+      await pageB
+        .locator(".doc-row", { hasText: "Repeated Removal Note" })
+        .waitFor({ state: "hidden", timeout: 10_000 });
+    };
+
+    try {
+      // First revocation -> 403 confirmation is held in flight
+      await revokeBob();
+      assert.equal(await first403Seen, 403);
+
+      // Restore Bob's access, append 5 more chars ("!NEW!"), switch away, then revoke again!
+      const restoreStatus = await pageA.evaluate(async (noteId) => {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}/members`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "bob@example.com", role: "editor" }),
+        });
+        return res.status;
+      }, repeatedNote.id);
+      assert.equal(restoreStatus, 200);
+
+      await pageB.locator(".doc-row", { hasText: "Repeated Removal Note" }).first().click();
+      assert.equal(await taB.inputValue(), "PUBLISHED DRAFT");
+      await taB.focus();
+      await pageB.evaluate(() => {
+        const el = document.querySelector("textarea.paper-body");
+        el.setSelectionRange(el.value.length, el.value.length);
+      });
+      await pageB.keyboard.insertText("!NEW!");
+      assert.equal(await taB.inputValue(), "PUBLISHED DRAFT!NEW!");
+
+      // Switch to Bob's personal note and revoke a second time
+      await pageB.locator(".doc-row", { hasText: "Bob Fallback Note" }).first().click();
+      await pageB.waitForFunction(
+        () => document.querySelector("input.paper-title")?.value === "Bob Fallback Note",
+        undefined,
+        { timeout: 10_000 },
+      );
+      await revokeBob();
+    } finally {
+      releaseFirst403();
+    }
+
+    const revBanner = pageB.locator('[data-testid="revoked-draft-banner"]').first();
+    await revBanner.waitFor({ state: "visible", timeout: 10_000 });
+    const recoveryResult = await pageB.evaluate((noteId) => {
+      const drafts = JSON.parse(
+        sessionStorage.getItem("chorus_revoked_drafts_v1_bob@example.com") || "[]",
+      );
+      return {
+        snapshot: sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`),
+        texts: drafts.filter((d) => d.noteId === noteId).map((d) => d.text),
+      };
+    }, repeatedNote.id);
+    assert.equal(recoveryResult.snapshot, null, "Revoked note snapshot must be deleted");
+    assert.deepEqual(
+      recoveryResult.texts,
+      [" DRAFT!NEW!"],
+      "Must recover all 11 draft characters once without losing '!NEW!'",
+    );
+
+    await revBanner.getByRole("button", { name: "Dismiss" }).click();
+    await pageB.locator('[data-testid="revoked-draft-banner"]').waitFor({
+      state: "hidden",
+      timeout: 5_000,
+    });
+    console.log("ok   chorus browser test 12: delayed 403 after restore preserved all 11 draft characters once");
   }
 
   await ctxA.close();

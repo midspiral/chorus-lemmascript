@@ -301,7 +301,7 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
   const knownLiveNotesRef = useRef<Map<string, string>>(new Map());
   const latestIndexRevRef = useRef(-1);
-  const confirmingRemovalRef = useRef<Set<string>>(new Set());
+  const confirmingRemovalRef = useRef<Map<string, symbol>>(new Map());
   const pendingRemovalClientsRef = useRef<Map<string, SyncClient>>(new Map());
   const inMemoryFallbackRef = useRef<Map<string, SyncClient>>(new Map());
   const editingTitleIdRef = useRef<string | null>(null);
@@ -527,9 +527,11 @@ export function App() {
   const confirmAndRescueRemovedNote = useCallback(
     (noteId: string, titleHint?: string) => {
       if (!email || confirmingRemovalRef.current.has(noteId)) return;
-      confirmingRemovalRef.current.add(noteId);
+      const request = Symbol();
+      confirmingRemovalRef.current.set(noteId, request);
       fetch(`/api/notes/${encodeURIComponent(noteId)}`, { credentials: "same-origin" })
         .then((res) => {
+          if (confirmingRemovalRef.current.get(noteId) !== request) return;
           if (res.status !== 403 && res.status !== 404) return;
           if (notesRef.current.some((n) => n.id === noteId)) return;
           rescueAndClearRemovedNote(noteId, titleHint);
@@ -538,6 +540,7 @@ export function App() {
           // Transient network failure — keep stored & in-memory draft intact until confirmed.
         })
         .finally(() => {
+          if (confirmingRemovalRef.current.get(noteId) !== request) return;
           confirmingRemovalRef.current.delete(noteId);
           pendingRemovalClientsRef.current.delete(noteId);
         });
@@ -659,6 +662,13 @@ export function App() {
       const listIds = new Set(list.map((n) => n.id));
 
       if (authoritative) {
+        // A return to the live list ends the previous removal attempt. Its delayed
+        // response must neither rescue an older draft nor cancel a later check.
+        for (const id of confirmingRemovalRef.current.keys()) {
+          if (!listIds.has(id)) continue;
+          confirmingRemovalRef.current.delete(id);
+          pendingRemovalClientsRef.current.delete(id);
+        }
         // Identify every note omitted from the authoritative live sidebar list (including
         // any persisted snapshots/preflight drafts in sessionStorage) and confirm removal
         // with NoteRoom (403/404) BEFORE destroying any stored snapshot.
