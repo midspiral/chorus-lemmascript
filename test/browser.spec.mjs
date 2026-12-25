@@ -7,8 +7,13 @@
  *   1. Selection-aware editing preserves Fugue non-interleaving ("cat " + "dog " before "apple")
  *   2. Selection-aware opposite deletions in "aa" merge to "" (never "a")
  *   3. Replacing 1,000 selected chars with "B" at the 12,000-node cap preserves all 11,999 chars & recovery "B"
+ *      (and preflight recovery persists across note switches/reload until dismissed)
  *   4. Revoking an editor with unacknowledged text preserves author recovery across sidebar note switch & reload
  *      (without retaining the revoked note body)
+ *   5. Stale initial HTTP GET /api/notes arriving after live WS updates never wipes an owner's offline deletion
+ *   6. Access revoked while awaitingResync === true preserves BOTH previously rejected and in-resync text
+ *   7. Access revoked after switching to another note rescues the removed note's draft and deletes its stored body
+ *   8. Native browser Undo after select-all preserves a concurrent remote deletion ("abc" -> "ac", never "abc")
  */
 
 import assert from "node:assert/strict";
@@ -288,7 +293,20 @@ try {
       return data.text.length;
     }, capNote.id);
     assert.equal(serverLen, 11999);
-    console.log("ok   chorus browser test 3: 1,000-char replacement at 12,000-node cap kept all 11,999 chars & recovery 'B'");
+
+    // Preflight recovery banner persists across note switch + return + reload until dismissed!
+    await openNoteInSidebar(pageA, "Opposite Delete Note");
+    await openNoteInSidebar(pageA, "Cap Replace Note");
+    await pageA.locator('[data-testid="rejected-draft-banner"]').waitFor({
+      state: "visible",
+      timeout: 5_000,
+    });
+    await pageA.locator('[data-testid="rejected-draft-banner"]').getByRole("button", { name: "Dismiss" }).click();
+    await pageA.locator('[data-testid="rejected-draft-banner"]').waitFor({
+      state: "hidden",
+      timeout: 5_000,
+    });
+    console.log("ok   chorus browser test 3: 1,000-char replacement at 12,000-node cap kept all 11,999 chars & persisted recovery 'B'");
   }
 
   // ── Test 4 (P1 #5): Revoking an editor with unacked text preserves author draft across sidebar switch & reload ──
@@ -388,6 +406,324 @@ try {
     await revBanner.getByRole("button", { name: "Dismiss" }).click();
     await revBanner.waitFor({ state: "hidden", timeout: 5_000 });
     console.log("ok   chorus browser test 4: revocation preserved author draft across sidebar switch & reload without keeping revoked body");
+  }
+
+  // ── Test 5 (Wave 1.1 #2a): Stale initial HTTP GET /api/notes must NOT wipe an owner's offline deletion ──
+  {
+    const ctxC = await browser.newContext();
+    const pageC = await ctxC.newPage();
+
+    let releaseStaleNotes;
+    const staleNotesGate = new Promise((r) => {
+      releaseStaleNotes = r;
+    });
+    let interceptedInitialList = false;
+
+    await pageC.route("**/api/notes", async (route) => {
+      if (route.request().method() === "GET" && !interceptedInitialList) {
+        interceptedInitialList = true;
+        // Fetch the authentic empty list from the server NOW, then hold it in flight
+        const response = await route.fetch();
+        await staleNotesGate;
+        await route.fulfill({ response });
+        return;
+      }
+      await route.continue();
+    });
+
+    await signInPage(pageC, "carol@example.com");
+
+    // Create a note via the real UI button while the stale initial GET /api/notes is still in flight
+    await pageC.getByRole("button", { name: "New note" }).first().click();
+    await pageC.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+
+    const taC = pageC.locator("textarea.paper-body");
+    await taC.focus();
+    await pageC.keyboard.type("abc");
+    const createdId = await pageC.evaluate(async () => {
+      const res = await fetch("/api/notes");
+      const data = await res.json();
+      return data.notes[0].id;
+    });
+    await pageC.waitForFunction(
+      async (noteId) => {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+        const data = await res.json();
+        return data.text === "abc";
+      },
+      createdId,
+      { timeout: 10_000 },
+    );
+
+    // Go offline and delete 'b' -> "ac"
+    await pageC.locator('button[title*="Live sync connected"]').click();
+    await taC.focus();
+    await pageC.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(1, 2));
+    await pageC.keyboard.press("Backspace");
+    assert.equal(await taC.inputValue(), "ac");
+
+    // Release the stale initial empty GET /api/notes response!
+    releaseStaleNotes();
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(await taC.inputValue(), "ac", "Stale initial HTTP /api/notes wiped local draft!");
+
+    // Reload and reconnect: the offline deletion MUST survive and sync to "ac" (never "abc")!
+    await pageC.unroute("**/api/notes");
+    await pageC.reload();
+    await pageC.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+    await pageC.waitForFunction(
+      async (noteId) => {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+        const data = await res.json();
+        return data.text === "ac";
+      },
+      createdId,
+      { timeout: 10_000 },
+    );
+    assert.equal(await taC.inputValue(), "ac");
+    await ctxC.close();
+    console.log("ok   chorus browser test 5: stale initial GET /api/notes preserved authorized owner's offline deletion ('ac')");
+  }
+
+  // ── Test 6 (Wave 1.1 #2b): Revocation while awaitingResync === true preserves BOTH FIRST and SECOND ──
+  {
+    const resyncNote = await createAndShareNote(pageA, "Revoke During Resync Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Revoke During Resync Note");
+
+    // Intercept Bob's NoteRoom WS: let the reconnect hello pass so server rejects FIRST,
+    // then hold the subsequent resync hello so rc.awaitingResync stays true!
+    let hellosSeen = 0;
+    await pageB.routeWebSocket(new RegExp(`/api/notes/${resyncNote.id}/ws`), (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg));
+          if (parsed.type === "hello") {
+            hellosSeen += 1;
+            if (hellosSeen >= 2) {
+              // Hold the resync hello so Bob remains in awaitingResync === true
+              return;
+            }
+          }
+        } catch {
+          // pass through
+        }
+        server.send(msg);
+      });
+      server.onMessage((msg) => ws.send(msg));
+    });
+
+    // Bob goes offline and types FIRST
+    await pageB.locator('button[title*="Live sync connected"]').click();
+    const taB = pageB.locator("textarea.paper-body");
+    await taB.focus();
+    await pageB.keyboard.type("FIRST");
+    assert.equal(await taB.inputValue(), "FIRST");
+
+    // Meanwhile Alice fills the note to 11,999 chars (12,000-node cap) so Bob's FIRST will be rejected
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    for (const len of [4000, 4000, 3999]) {
+      await pageA.keyboard.insertText("z".repeat(len));
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    await pageA.waitForFunction(
+      async (noteId) => {
+        const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
+        const data = await res.json();
+        return data.text?.length === 11999;
+      },
+      resyncNote.id,
+      { timeout: 15_000 },
+    );
+
+    // Bob reconnects -> FIRST is sent and rejected -> resync hello is held -> awaitingResync === true!
+    await pageB.locator('button[title*="Offline"]').click();
+    await pageB.locator('[data-testid="rejected-draft-banner"]').waitFor({
+      state: "visible",
+      timeout: 10_000,
+    });
+
+    // Bob types SECOND while awaitingResync === true
+    await taB.focus();
+    await pageB.evaluate(() => {
+      const el = document.querySelector("textarea.paper-body");
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    await pageB.keyboard.type("SECOND");
+
+    // Alice revokes Bob while resync is still pending!
+    const revokeStatus = await pageA.evaluate(async (noteId) => {
+      const res = await fetch(
+        `/api/notes/${encodeURIComponent(noteId)}/members/${encodeURIComponent("bob@example.com")}`,
+        { method: "DELETE" },
+      );
+      return res.status;
+    }, resyncNote.id);
+    assert.equal(revokeStatus, 200);
+
+    // Wait for sidebar switch and revoked-draft banner
+    await pageB.waitForFunction(
+      () => document.querySelector("input.paper-title")?.value !== "Revoke During Resync Note",
+      undefined,
+      { timeout: 10_000 },
+    );
+    const revBanner = pageB.locator('[data-testid="revoked-draft-banner"]').first();
+    await revBanner.waitFor({ state: "visible", timeout: 5_000 });
+
+    const storedAfterRevoke = await pageB.evaluate((noteId) => {
+      const raw = sessionStorage.getItem("chorus_revoked_drafts_v1_bob@example.com") ?? "";
+      const snap = sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`);
+      return { raw, snap };
+    }, resyncNote.id);
+    assert.equal(storedAfterRevoke.snap, null, "Revoked note snapshot must be deleted from storage");
+    assert.ok(
+      storedAfterRevoke.raw.includes("FIRST") && storedAfterRevoke.raw.includes("SECOND"),
+      `Expected BOTH FIRST and SECOND in revoked recovery, got ${storedAfterRevoke.raw}`,
+    );
+    assert.equal(
+      storedAfterRevoke.raw.includes("zzzz"),
+      false,
+      "Revoked note published body must not appear in recovery storage",
+    );
+
+    await revBanner.getByRole("button", { name: "Dismiss" }).click();
+    await pageB.locator('[data-testid="revoked-draft-banner"]').waitFor({
+      state: "hidden",
+      timeout: 5_000,
+    });
+    console.log("ok   chorus browser test 6: revocation during awaitingResync preserved BOTH 'FIRST' and 'SECOND'");
+  }
+
+  // ── Test 7 (Wave 1.1 #2c): Access revoked AFTER switching to another note rescues draft & clears snapshot ──
+  {
+    const switchedNote = await createAndShareNote(pageA, "Revoke After Switch Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Revoke After Switch Note");
+
+    const taA = pageA.locator("textarea.paper-body");
+    const taB = pageB.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("SECRET_SWITCH_BODY");
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "SECRET_SWITCH_BODY",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Bob goes offline, writes an offline draft on the shared note, then switches to his personal note!
+    await pageB.locator('button[title*="Live sync connected"]').click();
+    await taB.focus();
+    await pageB.evaluate(() => {
+      const el = document.querySelector("textarea.paper-body");
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    await pageB.keyboard.type(" SWITCH_OFFLINE_DRAFT");
+    assert.equal(await taB.inputValue(), "SECRET_SWITCH_BODY SWITCH_OFFLINE_DRAFT");
+
+    // Switch to Bob's fallback note and reconnect there (so selectedId !== switchedNote.id!)
+    const fallbackRow = pageB.locator(".doc-row", { hasText: "Bob Fallback Note" }).first();
+    await fallbackRow.click();
+    await pageB.locator('button[title*="Offline"]').click();
+    await pageB.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+
+    // Alice revokes Bob from the non-selected shared note!
+    const revokeStatus = await pageA.evaluate(async (noteId) => {
+      const res = await fetch(
+        `/api/notes/${encodeURIComponent(noteId)}/members/${encodeURIComponent("bob@example.com")}`,
+        { method: "DELETE" },
+      );
+      return res.status;
+    }, switchedNote.id);
+    assert.equal(revokeStatus, 200);
+
+    // Bob MUST immediately see the revoked draft banner while still on Bob Fallback Note!
+    const revBanner = pageB.locator('[data-testid="revoked-draft-banner"]').first();
+    await revBanner.waitFor({ state: "visible", timeout: 10_000 });
+
+    const storedAfterSwitchRevoke = await pageB.evaluate((noteId) => {
+      const dump = {};
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        dump[k] = sessionStorage.getItem(k);
+      }
+      return {
+        dumpStr: JSON.stringify(dump),
+        snap: sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`),
+      };
+    }, switchedNote.id);
+    assert.equal(storedAfterSwitchRevoke.snap, null, "Revoked note snapshot must be deleted after switch");
+    assert.ok(
+      storedAfterSwitchRevoke.dumpStr.includes("SWITCH_OFFLINE_DRAFT"),
+      `Expected SWITCH_OFFLINE_DRAFT in recovery, got ${storedAfterSwitchRevoke.dumpStr}`,
+    );
+    assert.equal(
+      storedAfterSwitchRevoke.dumpStr.includes("SECRET_SWITCH_BODY"),
+      false,
+      `Revoked note published body must not remain in sessionStorage! Got ${storedAfterSwitchRevoke.dumpStr}`,
+    );
+
+    await revBanner.getByRole("button", { name: "Dismiss" }).click();
+    await pageB.locator('[data-testid="revoked-draft-banner"]').waitFor({
+      state: "hidden",
+      timeout: 5_000,
+    });
+    console.log("ok   chorus browser test 7: revocation after switching notes rescued draft and purged revoked body");
+  }
+
+  // ── Test 8 (Wave 1.1 #3): Native browser Undo after select-all preserves Bob's deletion -> "ac" ──
+  {
+    await createAndShareNote(pageA, "Native Undo Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Native Undo Note");
+
+    const taA = pageA.locator("textarea.paper-body");
+    const taB = pageB.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("abc");
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "abc",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Go offline on both clients
+    await pageA.locator('button[title*="Live sync connected"]').click();
+    await pageB.locator('button[title*="Live sync connected"]').click();
+
+    // Alice types 'x' ("abcx"), selects all, and triggers browser-native Undo ("abc")
+    await taA.focus();
+    await pageA.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(3, 3));
+    await pageA.keyboard.type("x");
+    assert.equal(await taA.inputValue(), "abcx");
+    await pageA.evaluate(() => {
+      const el = document.querySelector("textarea.paper-body");
+      el.focus();
+      el.setSelectionRange(0, el.value.length);
+      document.execCommand("undo");
+    });
+    assert.equal(await taA.inputValue(), "abc");
+
+    // Bob concurrently deletes 'b' ("ac")
+    await taB.focus();
+    await pageB.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(2, 2));
+    await pageB.keyboard.press("Backspace");
+    assert.equal(await taB.inputValue(), "ac");
+
+    // Reconnect both and verify convergence to "ac" (NEVER "abc"!)
+    await pageA.locator('button[title*="Offline"]').click();
+    await pageB.locator('button[title*="Offline"]').click();
+    await pageA.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "ac",
+      undefined,
+      { timeout: 10_000 },
+    );
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "ac",
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await taA.inputValue(), "ac");
+    assert.equal(await taB.inputValue(), "ac");
+    console.log("ok   chorus browser test 8: native browser Undo after select-all preserved Bob's deletion -> 'ac'");
   }
 
   await ctxA.close();

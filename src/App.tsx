@@ -299,6 +299,8 @@ export function App() {
   const chunkInFlightRef = useRef(false);
   const notesRef = useRef<NoteSummary[]>([]);
   const selectedIdRef = useRef<string | null>(null);
+  const knownLiveNotesRef = useRef<Map<string, string>>(new Map());
+  const pendingCreatedNotesRef = useRef<Map<string, NoteSummary>>(new Map());
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
   const storageWarningDismissedRef = useRef(false);
@@ -311,6 +313,34 @@ export function App() {
   const storageKey = useCallback(
     (noteId: string) => `chorus_sync_v5_${noteId}_${email ?? ""}`,
     [email],
+  );
+
+  const preflightKey = useCallback(
+    (noteId: string) => `chorus_preflight_v1_${noteId}_${email ?? ""}`,
+    [email],
+  );
+
+  const readPreflightDraft = useCallback(
+    (noteId: string): string => {
+      try {
+        return sessionStorage.getItem(preflightKey(noteId)) ?? "";
+      } catch {
+        return "";
+      }
+    },
+    [preflightKey],
+  );
+
+  const writePreflightDraft = useCallback(
+    (noteId: string, text: string) => {
+      try {
+        if (text.length === 0) sessionStorage.removeItem(preflightKey(noteId));
+        else sessionStorage.setItem(preflightKey(noteId), text);
+      } catch {
+        // ignore quota errors
+      }
+    },
+    [preflightKey],
   );
 
   const revokedDraftsKey = useCallback(
@@ -338,11 +368,23 @@ export function App() {
     (noteId: string, text: string, titleHint?: string) => {
       if (!email || text.length === 0) return;
       const title =
-        titleHint ?? notesRef.current.find((n) => n.id === noteId)?.title ?? "Untitled";
+        titleHint ??
+        knownLiveNotesRef.current.get(noteId) ??
+        notesRef.current.find((n) => n.id === noteId)?.title ??
+        "Untitled";
       setRevokedDrafts((prev) => {
-        if (prev.some((d) => d.noteId === noteId && d.text === text)) return prev;
+        const existing = prev.find((d) => d.noteId === noteId);
+        if (existing) {
+          if (existing.text === text || existing.text.endsWith(text)) return prev;
+          const merged = `${existing.text}\n${text}`;
+          const next = prev.map((d) =>
+            d.noteId === noteId ? { ...d, title, text: merged, copied: false } : d,
+          );
+          persistRevokedDrafts(email, next);
+          return next;
+        }
         const next = [
-          ...prev.filter((d) => d.noteId !== noteId),
+          ...prev,
           { id: `${noteId}:${Date.now()}`, noteId, title, text, copied: false },
         ];
         persistRevokedDrafts(email, next);
@@ -405,6 +447,59 @@ export function App() {
     setCanRedo(rc ? rc.canRedo() : false);
     setRejectedDraftText(rc ? rc.getRejectedRecoveryText() : "");
   }, []);
+
+  /**
+   * Rescue ONLY the signed-in author's unacknowledged/recovery draft for a note whose
+   * access ended (revoked or deleted), then wipe all stored snapshots for that note so
+   * neither the published body nor stale local ops remain in `sessionStorage`.
+   *
+   * Uses `resetForRoom(noteId)` rather than `onRejected(...)` so edits typed while
+   * `awaitingResync === true` (after an earlier rejection) are captured alongside prior
+   * recovery text instead of being ignored.
+   */
+  const rescueAndClearRemovedNote = useCallback(
+    (noteId: string, titleHint?: string) => {
+      const activeRc =
+        clientRef.current && clientRef.current.getRoomId() === noteId ? clientRef.current : null;
+      let rc: SyncClient | null = activeRc;
+      if (!rc) {
+        try {
+          const saved = sessionStorage.getItem(storageKey(noteId));
+          if (saved) rc = SyncClient.load(saved, { roomId: noteId });
+        } catch {
+          rc = null;
+        }
+      }
+
+      const preflight = readPreflightDraft(noteId);
+      let rescued = "";
+      if (rc) {
+        if (rc.hasUnsyncedOps() || rc.getRejectedRecoveryText().length > 0) {
+          rc.resetForRoom(noteId);
+          rescued = rc.getRejectedRecoveryText();
+          rc.clearRejectedRecoveryText();
+        } else if (activeRc) {
+          rc.resetForRoom(noteId);
+        }
+      }
+      const combined = rescued + preflight;
+      if (combined.length > 0) {
+        recordRevokedDraft(noteId, combined, titleHint);
+      }
+
+      try {
+        sessionStorage.removeItem(storageKey(noteId));
+        sessionStorage.removeItem(preflightKey(noteId));
+      } catch {
+        // ignore
+      }
+      if (selectedIdRef.current === noteId) {
+        setPreflightDraftText("");
+        if (activeRc) syncUiFromClient();
+      }
+    },
+    [preflightKey, readPreflightDraft, recordRevokedDraft, storageKey, syncUiFromClient],
+  );
 
   /**
    * Apply a remote SyncClient update while preserving the user's textarea caret via
@@ -485,6 +580,8 @@ export function App() {
 
   // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
   useEffect(() => {
+    knownLiveNotesRef.current.clear();
+    pendingCreatedNotesRef.current.clear();
     if (!email) {
       setNotes([]);
       setNotesLoaded(false);
@@ -495,45 +592,64 @@ export function App() {
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
+    let hasLiveIndexUpdate = false;
 
-    const applyIncomingNotes = (list: NoteSummary[]) => {
-      // If the currently selected note vanished from the sidebar (revoked or deleted) BEFORE
-      // the NoteRoom WS delivered `{ type: "revoked" }`, rescue ONLY the author's unacked draft
-      // into `revokedDrafts` and clear the revoked note's stored snapshot immediately!
-      const curSelected = selectedIdRef.current;
-      if (
-        curSelected &&
-        notesRef.current.some((n) => n.id === curSelected) &&
-        !list.some((n) => n.id === curSelected)
-      ) {
-        const lostNote = notesRef.current.find((n) => n.id === curSelected);
-        let rc =
-          clientRef.current && clientRef.current.getRoomId() === curSelected
-            ? clientRef.current
-            : null;
-        if (!rc) {
-          try {
-            const saved = sessionStorage.getItem(storageKey(curSelected));
-            if (saved) rc = SyncClient.load(saved, { roomId: curSelected });
-          } catch {
-            rc = null;
+    const applyIncomingNotes = (rawList: NoteSummary[], authoritative: boolean) => {
+      if (authoritative) {
+        hasLiveIndexUpdate = true;
+      }
+      const rawIds = new Set(rawList.map((n) => n.id));
+      if (authoritative) {
+        for (const id of rawIds) {
+          pendingCreatedNotesRef.current.delete(id);
+        }
+      }
+
+      // Preserve any locally-created note whose HTTP 201 landed ahead of an earlier frame
+      const list: NoteSummary[] = [...rawList];
+      for (const [id, created] of pendingCreatedNotesRef.current) {
+        if (!rawIds.has(id)) {
+          list.unshift(created);
+        }
+      }
+      const listIds = new Set(list.map((n) => n.id));
+
+      if (authoritative) {
+        // Rescue author drafts and clear stored snapshots for EVERY note removed from
+        // the authoritative live sidebar list, independently of which note is selected!
+        const removed = new Map<string, string | undefined>();
+        for (const [id, title] of knownLiveNotesRef.current) {
+          if (!listIds.has(id)) {
+            removed.set(id, title);
           }
         }
-        if (rc && (rc.hasUnsyncedOps() || rc.getRejectedRecoveryText().length > 0)) {
-          const rb = rc.onRejected({
-            type: "rejected",
-            reason: "Your access to this note ended.",
-            fullOps: [],
-          });
-          if (rb.cumulativeRejectedText.length > 0) {
-            recordRevokedDraft(curSelected, rb.cumulativeRejectedText, lostNote?.title);
-          }
-        }
+        const suffix = `_${email}`;
+        const syncPrefix = "chorus_sync_v5_";
+        const preflightPrefix = "chorus_preflight_v1_";
         try {
-          sessionStorage.removeItem(storageKey(curSelected));
+          for (let i = 0; i < sessionStorage.length; i++) {
+            const key = sessionStorage.key(i);
+            if (!key || !key.endsWith(suffix)) continue;
+            let storedNoteId: string | null = null;
+            if (key.startsWith(syncPrefix)) {
+              storedNoteId = key.slice(syncPrefix.length, key.length - suffix.length);
+            } else if (key.startsWith(preflightPrefix)) {
+              storedNoteId = key.slice(preflightPrefix.length, key.length - suffix.length);
+            }
+            if (storedNoteId && !listIds.has(storedNoteId) && !removed.has(storedNoteId)) {
+              const titleHint = notesRef.current.find((n) => n.id === storedNoteId)?.title;
+              removed.set(storedNoteId, titleHint);
+            }
+          }
         } catch {
           // ignore
         }
+
+        for (const [removedId, titleHint] of removed) {
+          rescueAndClearRemovedNote(removedId, titleHint);
+        }
+
+        knownLiveNotesRef.current = new Map(list.map((n) => [n.id, n.title]));
       }
 
       setNotes((prev) =>
@@ -547,15 +663,16 @@ export function App() {
       );
       setNotesLoaded(true);
       setSelectedId((prev) => {
-        if (prev && list.some((n) => n.id === prev)) return prev;
+        if (prev && listIds.has(prev)) return prev;
         return list[0]?.id ?? null;
       });
     };
 
-    // Initial HTTP fetch for instant first paint, followed by live WS push
+    // Initial HTTP fetch for instant first paint — never authoritative for removals, and
+    // completely ignored if a live UserIndex WS frame has already arrived.
     apiJson<{ notes: NoteSummary[] }>("/api/notes")
       .then((res) => {
-        if (!closed) applyIncomingNotes(res.notes);
+        if (!closed && !hasLiveIndexUpdate) applyIncomingNotes(res.notes, false);
       })
       .catch(() => {});
 
@@ -565,7 +682,7 @@ export function App() {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as IndexServerMessage;
-          if (msg.type === "notes") applyIncomingNotes(msg.notes);
+          if (msg.type === "notes") applyIncomingNotes(msg.notes, true);
         } catch {
           // ignore
         }
@@ -584,13 +701,13 @@ export function App() {
       if (retryTimer) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [email, recordRevokedDraft, storageKey]);
+  }, [email, rescueAndClearRemovedNote]);
 
   // ── Load local SyncClient snapshot synchronously before paint (no Web Locks needed!) ──
   useLayoutEffect(() => {
     setPeers([]);
     setRejectedDraftCopied(false);
-    setPreflightDraftText("");
+    setPreflightDraftText(email && selectedId ? readPreflightDraft(selectedId) : "");
     composingRef.current = false;
     setComposingText(null);
     deferredRemoteRef.current = [];
@@ -613,7 +730,7 @@ export function App() {
     }
     clientRef.current = rc;
     syncUiFromClient();
-  }, [email, selectedId, storageKey, syncUiFromClient]);
+  }, [email, readPreflightDraft, selectedId, storageKey, syncUiFromClient]);
 
   const resetOutboundQueue = useCallback(() => {
     outboundChunksRef.current = [];
@@ -691,7 +808,7 @@ export function App() {
           resetOutboundQueue();
           setWsConnected(false);
           setNotice({ kind: "denied", text: "Room identity mismatch — stopped syncing." });
-          ws.close(1008, "Room mismatch");
+          ws.close();
           return;
         }
         setWsConnected(true);
@@ -742,20 +859,8 @@ export function App() {
         resetOutboundQueue();
         setWsConnected(false);
         setNotice({ kind: "denied", text: reason });
-        const rc = clientRef.current;
-        if (rc) {
-          const rb = rc.onRejected({ type: "rejected", reason, fullOps: [] });
-          if (rb.cumulativeRejectedText.length > 0) {
-            recordRevokedDraft(noteId, rb.cumulativeRejectedText);
-          }
-          try {
-            sessionStorage.removeItem(storageKey(noteId));
-          } catch {
-            // ignore
-          }
-          syncUiFromClient();
-        }
-        ws.close(1008, "Access revoked");
+        rescueAndClearRemovedNote(noteId);
+        ws.close();
       };
 
       ws.onopen = () => {
@@ -841,12 +946,9 @@ export function App() {
         if (chorusMsg.type === "deleted") {
           stopReconnect = true;
           resetOutboundQueue();
-          try {
-            sessionStorage.removeItem(storageKey(noteId));
-          } catch {
-            // ignore
-          }
+          rescueAndClearRemovedNote(noteId);
           setNotice({ kind: "denied", text: "This note was deleted." });
+          ws.close();
           return;
         }
 
@@ -888,11 +990,10 @@ export function App() {
     online,
     persistLocalClient,
     pumpOutboundQueue,
-    recordRevokedDraft,
+    rescueAndClearRemovedNote,
     resetOutboundQueue,
     runWithAnchoredCaret,
     selectedId,
-    storageKey,
     syncUiFromClient,
   ]);
 
@@ -938,7 +1039,11 @@ export function App() {
           kind: "denied",
           text: `document size limit (${effectiveMaxNodes} nodes) exceeded`,
         });
-        setPreflightDraftText((prev) => prev + plan.insertText);
+        setPreflightDraftText((prev) => {
+          const next = prev + plan.insertText;
+          if (selectedId) writePreflightDraft(selectedId, next);
+          return next;
+        });
         setRejectedDraftCopied(false);
         // Restore textarea to the untouched document text and pre-edit selection
         const el = textareaRef.current;
@@ -1151,6 +1256,7 @@ export function App() {
         method: "POST",
         body: JSON.stringify({ title: "Untitled" }),
       });
+      pendingCreatedNotesRef.current.set(created.id, created);
       setNotes((prev) => [created, ...prev.filter((n) => n.id !== created.id)]);
       setNotesLoaded(true);
       setSelectedId(created.id);
@@ -1232,7 +1338,11 @@ export function App() {
                 const suffix = `_${email}`;
                 for (let i = sessionStorage.length - 1; i >= 0; i--) {
                   const k = sessionStorage.key(i);
-                  if (k && k.startsWith("chorus_sync_v5_") && k.endsWith(suffix)) {
+                  if (
+                    k &&
+                    (k.startsWith("chorus_sync_v5_") || k.startsWith("chorus_preflight_v1_")) &&
+                    k.endsWith(suffix)
+                  ) {
                     sessionStorage.removeItem(k);
                   }
                 }
@@ -1392,12 +1502,12 @@ export function App() {
                     onClick={async () => {
                       try {
                         await navigator.clipboard.writeText(draft.text);
+                        setRevokedDrafts((prev) =>
+                          prev.map((d) => (d.id === draft.id ? { ...d, copied: true } : d)),
+                        );
                       } catch {
                         // ignore clipboard errors
                       }
-                      setRevokedDrafts((prev) =>
-                        prev.map((d) => (d.id === draft.id ? { ...d, copied: true } : d)),
-                      );
                     }}
                   >
                     {draft.copied ? "Copied!" : "Copy unsaved text"}
@@ -1444,6 +1554,7 @@ export function App() {
                         rc.clearRejectedRecoveryText();
                         if (selectedId) persistLocalClient(selectedId, rc);
                       }
+                      if (selectedId) writePreflightDraft(selectedId, "");
                       setRejectedDraftText("");
                       setPreflightDraftText("");
                       setRejectedDraftCopied(false);
@@ -1799,6 +1910,7 @@ export function App() {
                   className="ghost-text-btn danger"
                   onClick={async () => {
                     try {
+                      pendingCreatedNotesRef.current.delete(activeNote.id);
                       await apiJson(`/api/notes/${encodeURIComponent(activeNote.id)}`, {
                         method: "DELETE",
                       });

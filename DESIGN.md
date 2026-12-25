@@ -66,10 +66,12 @@ zero mock servers or unused build-time proofs:
 - **Note size cap (`12,000` CRDT nodes) & replacement protection:** `NoteRoom`
   persists ops in individual SQLite `fugue_batches` rows (no single-key KV cliff
   and no `AUTOINCREMENT` overhead) and caps new inserts at 12,000 CRDT nodes
-  (deletes remain allowed). Replacements up to `maxOpsPerMessage` (`4,000` ops)
-  are kept in a single atomic message (live and on reconnect) with deterministic
-  `maxNodes` preflight on the client so over-capacity replacements never commit
-  only their destructive deletions. Oversized replacements (`> 4,000` ops) emit
+  (deletes remain allowed). Live replacements up to `maxOpsPerMessage`
+  (`4,000` ops) are sent in a single atomic message, and reconnect deltas keep
+  that single-message atomicity whenever the entire reconnect delta fits within
+  `maxOpsPerMessage` (`4,000` ops); deterministic `maxNodes` preflight on the
+  client also prevents over-capacity replacements from committing only their
+  destructive deletions. Oversized replacements (`> 4,000` ops) emit
   inserts before deletes with ack-paced sequential chunks, which prevents
   destructive deletes on capacity rejection (though without multi-message server
   transactions, a permission revocation between an insert chunk and a delete
