@@ -131,6 +131,24 @@ async function createAndShareNote(alicePage, title, bobEmail) {
   const row = alicePage.locator(".doc-row", { hasText: title }).first();
   await row.waitFor({ state: "visible", timeout: 10_000 });
   await row.click();
+  try {
+    await alicePage.waitForFunction(
+      (expected) =>
+        document.querySelectorAll("input.paper-title").length === 1 &&
+        document.querySelector("input.paper-title")?.value === expected,
+      title,
+      { timeout: 10_000 },
+    );
+  } catch (err) {
+    const diag = await alicePage.evaluate(() => ({
+      titleInputs: Array.from(document.querySelectorAll("input.paper-title")).map((el) => el.value),
+      rows: Array.from(document.querySelectorAll(".doc-row")).map((r) => ({
+        text: r.textContent,
+        active: r.classList.contains("active"),
+      })),
+    }));
+    throw new Error(`createAndShareNote(${title}) failed: ${JSON.stringify(diag)}`, { cause: err });
+  }
   await alicePage.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
   return created;
 }
@@ -139,6 +157,11 @@ async function openNoteInSidebar(page, title) {
   const row = page.locator(".doc-row", { hasText: title }).first();
   await row.waitFor({ state: "visible", timeout: 10_000 });
   await row.click();
+  await page.waitForFunction(
+    (expected) => document.querySelector("input.paper-title")?.value === expected,
+    title,
+    { timeout: 10_000 },
+  );
   await page.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
 }
 
@@ -495,29 +518,6 @@ try {
     const resyncNote = await createAndShareNote(pageA, "Revoke During Resync Note", "bob@example.com");
     await openNoteInSidebar(pageB, "Revoke During Resync Note");
 
-    // Intercept Bob's NoteRoom WS: let the reconnect hello pass so server rejects FIRST,
-    // then hold the subsequent resync hello so rc.awaitingResync stays true!
-    let hellosSeen = 0;
-    await pageB.routeWebSocket(new RegExp(`/api/notes/${resyncNote.id}/ws`), (ws) => {
-      const server = ws.connectToServer();
-      ws.onMessage((msg) => {
-        try {
-          const parsed = JSON.parse(String(msg));
-          if (parsed.type === "hello") {
-            hellosSeen += 1;
-            if (hellosSeen >= 2) {
-              // Hold the resync hello so Bob remains in awaitingResync === true
-              return;
-            }
-          }
-        } catch {
-          // pass through
-        }
-        server.send(msg);
-      });
-      server.onMessage((msg) => ws.send(msg));
-    });
-
     // Bob goes offline and types FIRST
     await pageB.locator('button[title*="Live sync connected"]').click();
     const taB = pageB.locator("textarea.paper-body");
@@ -541,6 +541,29 @@ try {
       resyncNote.id,
       { timeout: 15_000 },
     );
+
+    // Intercept Bob's NoteRoom WS right before reconnecting: let the reconnect hello pass so
+    // server rejects FIRST, then hold the subsequent resync hello so rc.awaitingResync stays true!
+    let hellosSeen = 0;
+    await pageB.routeWebSocket(new RegExp(`/api/notes/${resyncNote.id}/ws`), (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg));
+          if (parsed.type === "hello") {
+            hellosSeen += 1;
+            if (hellosSeen >= 2) {
+              // Hold the resync hello so Bob remains in awaitingResync === true
+              return;
+            }
+          }
+        } catch {
+          // pass through
+        }
+        server.send(msg);
+      });
+      server.onMessage((msg) => ws.send(msg));
+    });
 
     // Bob reconnects -> FIRST is sent and rejected -> resync hello is held -> awaitingResync === true!
     await pageB.locator('button[title*="Offline"]').click();

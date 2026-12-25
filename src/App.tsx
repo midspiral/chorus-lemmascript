@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   FugueDoc,
@@ -947,6 +947,7 @@ export function App() {
 
   // ── Load local SyncClient snapshot synchronously before paint (no Web Locks needed!) ──
   useLayoutEffect(() => {
+    setWsConnected(false);
     setPeers([]);
     setRejectedDraftCopied(false);
     setPreflightDraftText(email && selectedId ? readPreflightDraft(selectedId) : "");
@@ -1894,9 +1895,8 @@ export function App() {
             )}
 
             {activeNote ? (
-              <>
+              <Fragment key={activeNote.id}>
                 <input
-                  key={activeNote.id}
                   className="paper-title"
                   value={activeNote.title}
                   readOnly={isViewer}
@@ -1937,7 +1937,6 @@ export function App() {
                   <MarkdownPreview text={docText} />
                 ) : (
                   <textarea
-                    key={activeNote.id}
                     ref={textareaRef}
                     className="paper-body"
                     value={composingText ?? docText}
@@ -2048,7 +2047,7 @@ export function App() {
                     }}
                   />
                 )}
-              </>
+              </Fragment>
             ) : notesLoaded ? (
               <div className="empty-paper">
                 <h2>{notes.length > 0 ? "Select a note" : "Write Together"}</h2>
