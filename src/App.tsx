@@ -25,6 +25,18 @@ import {
 } from "./protocol";
 
 const THEME_KEY = "chorus_theme_cf";
+const AUTH_CHANNEL = "chorus-auth-v1";
+
+function broadcastAuthChange(nextEmail: string | null): void {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const ch = new BroadcastChannel(AUTH_CHANNEL);
+    ch.postMessage({ type: "auth-changed", email: nextEmail });
+    ch.close();
+  } catch {
+    // ignore
+  }
+}
 const MOBILE_MEDIA = "(max-width: 780px)";
 
 function isMobileViewport(): boolean {
@@ -302,12 +314,36 @@ export function App() {
   const [devCode, setDevCode] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [signOutBusy, setSignOutBusy] = useState(false);
+  const emailRef = useRef<string | null>(null);
+  emailRef.current = email;
 
   useEffect(() => {
     apiJson<{ email: string | null }>("/api/auth/me")
       .then((res) => setEmail(res.email))
       .catch(() => setEmail(null))
       .finally(() => setAuthReady(true));
+  }, []);
+
+  // Synchronize sign-out and account switches across open browser tabs immediately
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel(AUTH_CHANNEL);
+    ch.onmessage = (ev: MessageEvent<{ type?: string; email?: string | null }>) => {
+      const msg = ev.data;
+      if (!msg || msg.type !== "auth-changed") return;
+      const nextEmail = typeof msg.email === "string" ? msg.email : null;
+      if (nextEmail === emailRef.current) return;
+      setNotice(null);
+      setShareNoteId(null);
+      setConfirmDeleteNoteId(null);
+      setShareBusy(false);
+      setNotes([]);
+      setNotesLoaded(false);
+      setSelectedId(null);
+      setEmail(nextEmail);
+    };
+    return () => ch.close();
   }, []);
 
   // Workspace
@@ -924,9 +960,14 @@ export function App() {
 
     // Initial HTTP fetch for instant first paint — never authoritative for removals, and
     // completely ignored if a live UserIndex WS frame has already arrived (or has newer rev).
-    apiJson<{ notes: NoteSummary[]; rev?: number }>("/api/notes")
+    apiJson<{ email?: string; notes: NoteSummary[]; rev?: number }>("/api/notes")
       .then((res) => {
-        if (!closed && !hasLiveIndexUpdate) applyIncomingNotes(res.notes, res.rev, false);
+        if (closed) return;
+        if (res.email && res.email !== email) {
+          setEmail(res.email);
+          return;
+        }
+        if (!hasLiveIndexUpdate) applyIncomingNotes(res.notes, res.rev, false);
       })
       .catch(() => {});
 
@@ -936,14 +977,41 @@ export function App() {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as IndexServerMessage;
-          if (msg.type === "notes") applyIncomingNotes(msg.notes, msg.rev, true);
+          if (msg.type === "notes") {
+            if (msg.email && msg.email !== email) {
+              // Session cookie switched accounts in another tab -> rebind cleanly!
+              closed = true;
+              ws?.close();
+              setNotes([]);
+              setNotesLoaded(false);
+              setSelectedId(null);
+              setEmail(msg.email);
+              return;
+            }
+            applyIncomingNotes(msg.notes, msg.rev, true);
+          }
         } catch {
           // ignore
         }
       };
       ws.onclose = () => {
         if (!closed) {
-          retryTimer = window.setTimeout(connect, 1500);
+          // Check whether another tab signed out or switched accounts before reconnecting
+          apiJson<{ email: string | null }>("/api/auth/me")
+            .then((res) => {
+              if (closed) return;
+              if (res.email !== email) {
+                setNotes([]);
+                setNotesLoaded(false);
+                setSelectedId(null);
+                setEmail(res.email);
+                return;
+              }
+              retryTimer = window.setTimeout(connect, 1500);
+            })
+            .catch(() => {
+              if (!closed) retryTimer = window.setTimeout(connect, 1500);
+            });
         }
       };
     };
@@ -1500,6 +1568,7 @@ export function App() {
                     body: JSON.stringify({ code: codeInput }),
                   });
                   setEmail(res.email);
+                  broadcastAuthChange(res.email);
                   setAuthStep("email");
                   setDevCode(null);
                   setCodeInput("");
@@ -1685,8 +1754,20 @@ export function App() {
           </span>
           <button
             className="ghost-text-btn"
+            disabled={signOutBusy}
             onClick={async () => {
-              await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+              if (signOutBusy) return;
+              setSignOutBusy(true);
+              try {
+                await apiJson("/api/auth/logout", { method: "POST" });
+              } catch {
+                setNotice({
+                  kind: "denied",
+                  text: "Sign out failed — please check your connection and try again.",
+                });
+                setSignOutBusy(false);
+                return;
+              }
               try {
                 const suffix = `_${email}`;
                 for (let i = sessionStorage.length - 1; i >= 0; i--) {
@@ -1713,9 +1794,11 @@ export function App() {
               setEmail(null);
               setNotes([]);
               setSelectedId(null);
+              setSignOutBusy(false);
+              broadcastAuthChange(null);
             }}
           >
-            Sign out
+            {signOutBusy ? "Signing out…" : "Sign out"}
           </button>
         </div>
       </aside>

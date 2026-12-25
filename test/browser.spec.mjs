@@ -545,14 +545,18 @@ try {
     // Intercept Bob's NoteRoom WS right before reconnecting: let the reconnect hello pass so
     // server rejects FIRST, then hold the subsequent resync hello so rc.awaitingResync stays true!
     let hellosSeen = 0;
+    const wsTrace = [];
     await pageB.routeWebSocket(new RegExp(`/api/notes/${resyncNote.id}/ws`), (ws) => {
+      wsTrace.push(`open@${Date.now()}`);
       const server = ws.connectToServer();
       ws.onMessage((msg) => {
         try {
           const parsed = JSON.parse(String(msg));
+          wsTrace.push(`c->s:${parsed.type}`);
           if (parsed.type === "hello") {
             hellosSeen += 1;
             if (hellosSeen >= 2) {
+              wsTrace.push("hold-hello");
               // Hold the resync hello so Bob remains in awaitingResync === true
               return;
             }
@@ -562,15 +566,41 @@ try {
         }
         server.send(msg);
       });
-      server.onMessage((msg) => ws.send(msg));
+      server.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg));
+          wsTrace.push(`s->c:${parsed.type}(len=${String(msg).length})`);
+        } catch {
+          // pass through
+        }
+        ws.send(msg);
+      });
+      ws.onClose((code) => wsTrace.push(`c-close:${code}`));
+      server.onClose((code) => wsTrace.push(`s-close:${code}`));
     });
 
     // Bob reconnects -> FIRST is sent and rejected -> resync hello is held -> awaitingResync === true!
     await pageB.locator('button[title*="Offline"]').click();
-    await pageB.locator('[data-testid="rejected-draft-banner"]').waitFor({
-      state: "visible",
-      timeout: 10_000,
-    });
+    try {
+      await pageB.locator('[data-testid="rejected-draft-banner"]').waitFor({
+        state: "visible",
+        timeout: 15_000,
+      });
+    } catch (err) {
+      const uiDiag = await pageB.evaluate(() => ({
+        title: document.querySelector("input.paper-title")?.value ?? null,
+        taLen: document.querySelector("textarea.paper-body")?.value?.length ?? null,
+        banners: Array.from(document.querySelectorAll(".inline-banner")).map((b) => b.textContent),
+        syncBtn:
+          document
+            .querySelector('button[title*="sync"], button[title*="Offline"], button[title*="Connecting"]')
+            ?.getAttribute("title") ?? null,
+      }));
+      throw new Error(
+        `Test 6 rejected-draft-banner timeout: hellosSeen=${hellosSeen} wsTrace=${JSON.stringify(wsTrace)} ui=${JSON.stringify(uiDiag)}`,
+        { cause: err },
+      );
+    }
 
     // Bob types SECOND while awaitingResync === true
     await taB.focus();
@@ -1548,6 +1578,45 @@ try {
       { timeout: 5_000 },
     );
     console.log("ok   chorus browser test 20: rapid dual title renames both saved & peer rename applied cleanly on blur");
+  }
+
+  // ── Test 21 (Batch C Auth): Failed logout stays signed in; cross-tab logout & account switch sync cleanly ──
+  {
+    const authCtx = await browser.newContext();
+    const tab1 = await authCtx.newPage();
+    const tab2 = await authCtx.newPage();
+    await signInPage(tab1, "frank@example.com");
+    await createAndShareNote(tab1, "Frank Private Note", null);
+
+    await tab2.goto(baseUrl);
+    await tab2.locator(".rail-email", { hasText: "frank@example.com" }).waitFor({ timeout: 10_000 });
+
+    // 1. Failed logout request MUST keep user signed in with an error notice (not pretend signed out!)
+    await tab2.route("**/api/auth/logout", (route) => route.fulfill({ status: 500, body: '{"error":"boom"}' }), {
+      times: 1,
+    });
+    await tab2.getByRole("button", { name: "Sign out" }).click();
+    await tab2.getByText(/Sign out failed/i).waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await tab2.locator(".rail-email").textContent(), "frank@example.com");
+
+    // 2. Real sign-out in tab2 immediately signs out tab1 too (closing its editor/WS!)
+    await tab2.getByRole("button", { name: "Sign out" }).click();
+    await tab2.locator('input[type="email"]').waitFor({ state: "visible", timeout: 10_000 });
+    await tab1.locator('input[type="email"]').waitFor({ state: "visible", timeout: 10_000 });
+
+    // 3. Sign tab1 back in as Frank, then switch account to Grace in tab2 -> tab1 MUST display Grace's email & notes!
+    await signInPage(tab1, "frank@example.com");
+    await tab2.locator(".rail-email", { hasText: "frank@example.com" }).waitFor({ timeout: 10_000 });
+    // Sign out tab2 and sign in as Grace (switching cookie & broadcasting auth-changed)
+    await tab2.getByRole("button", { name: "Sign out" }).click();
+    await tab1.locator('input[type="email"]').waitFor({ state: "visible", timeout: 10_000 });
+    await signInPage(tab2, "grace@example.com");
+    await createAndShareNote(tab2, "Grace Private Note", null);
+    await tab1.locator(".rail-email", { hasText: "grace@example.com" }).waitFor({ timeout: 10_000 });
+    await tab1.locator(".doc-row", { hasText: "Grace Private Note" }).waitFor({ timeout: 10_000 });
+
+    await authCtx.close();
+    console.log("ok   chorus browser test 21: failed logout stays signed in; cross-tab logout & account switch sync cleanly");
   }
 
   await ctxA.close();

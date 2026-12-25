@@ -63,6 +63,7 @@ export type ServerRoomMessage =
 
 export type IndexServerMessage = {
   type: "notes";
+  email?: string;
   notes: NoteSummary[];
   rev?: number;
 };

@@ -314,8 +314,23 @@ export class UserIndex extends DurableObject<Env> {
   }
 
   private broadcastNotes() {
-    const payload = JSON.stringify({ type: "notes", notes: this.sortedNotes(), rev: this.rev });
+    const notes = this.sortedNotes();
     for (const ws of this.ctx.getWebSockets()) {
+      let email: string | undefined;
+      try {
+        const att = ws.deserializeAttachment() as { email?: string } | null;
+        if (att && typeof att.email === "string" && att.email.length > 0) {
+          email = att.email;
+        }
+      } catch {
+        // ignore
+      }
+      const payload = JSON.stringify({
+        type: "notes",
+        ...(email ? { email } : {}),
+        notes,
+        rev: this.rev,
+      });
       try {
         ws.send(payload);
       } catch {
@@ -355,11 +370,22 @@ export class UserIndex extends DurableObject<Env> {
       if (this.ctx.getWebSockets().length >= 64) {
         return json({ error: "Too many open connections." }, 429);
       }
+      const viewerEmail = (request.headers.get("X-Viewer-Email") || "").trim().toLowerCase();
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
+      if (viewerEmail) {
+        server.serializeAttachment({ email: viewerEmail });
+      }
       try {
-        server.send(JSON.stringify({ type: "notes", notes: this.sortedNotes(), rev: this.rev }));
+        server.send(
+          JSON.stringify({
+            type: "notes",
+            ...(viewerEmail ? { email: viewerEmail } : {}),
+            notes: this.sortedNotes(),
+            rev: this.rev,
+          }),
+        );
       } catch {
         // ignore
       }
@@ -529,7 +555,12 @@ export class UserIndex extends DurableObject<Env> {
     }
 
     if (request.method === "GET" && url.pathname === "/notes") {
-      return json({ notes: this.sortedNotes(), rev: this.rev });
+      const viewerEmail = (request.headers.get("X-Viewer-Email") || "").trim().toLowerCase();
+      return json({
+        ...(viewerEmail ? { email: viewerEmail } : {}),
+        notes: this.sortedNotes(),
+        rev: this.rev,
+      });
     }
 
     if (request.method === "PUT" && url.pathname === "/upsert") {
@@ -1468,13 +1499,17 @@ export default {
     // Live per-user sidebar WebSocket
     if (url.pathname === "/api/index/ws") {
       const stub = env.USER_INDEX.get(env.USER_INDEX.idFromName(viewerEmail));
-      return stub.fetch(request);
+      const wsHeaders = new Headers(request.headers);
+      wsHeaders.set("X-Viewer-Email", viewerEmail);
+      return stub.fetch(new Request("https://index/ws", { headers: wsHeaders }));
     }
 
     // List notes
     if (request.method === "GET" && url.pathname === "/api/notes") {
       const stub = env.USER_INDEX.get(env.USER_INDEX.idFromName(viewerEmail));
-      return stub.fetch("https://index/notes");
+      return stub.fetch("https://index/notes", {
+        headers: { "X-Viewer-Email": viewerEmail },
+      });
     }
 
     // Create note
