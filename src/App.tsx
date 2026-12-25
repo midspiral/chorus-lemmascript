@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } f
 import { flushSync } from "react-dom";
 import {
   FugueDoc,
+  coalesceNextWireBatch,
   parseFugueOps,
   parseServerMessage,
   planTextEdit,
@@ -340,6 +341,7 @@ export function App() {
   // Active FugueDoc state
   const [docText, setDocText] = useState("");
   const [docNodeCount, setDocNodeCount] = useState(0);
+  const [hasUnsynced, setHasUnsynced] = useState(false);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [composingText, setComposingText] = useState<string | null>(null);
@@ -357,6 +359,7 @@ export function App() {
   const compStartSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const outboundChunksRef = useRef<FugueOp[][]>([]);
   const chunkInFlightRef = useRef(false);
+  const ackTimerRef = useRef<number | null>(null);
   const notesRef = useRef<NoteSummary[]>([]);
   const selectedIdRef = useRef<string | null>(null);
   const hasInitializedSelectionRef = useRef(false);
@@ -366,7 +369,8 @@ export function App() {
   const pendingRemovalClientsRef = useRef<Map<string, SyncClient>>(new Map());
   const inMemoryFallbackRef = useRef<Map<string, SyncClient>>(new Map());
   const editingTitleIdRef = useRef<string | null>(null);
-  const renameTimerRef = useRef<number | null>(null);
+  const pendingServerTitlesRef = useRef<Map<string, string>>(new Map());
+  const renameTimersRef = useRef<Map<string, number>>(new Map());
   const storageWarningDismissedRef = useRef(false);
   const composingRef = useRef(false);
   const deferredRemoteRef = useRef<Array<() => void>>([]);
@@ -615,6 +619,7 @@ export function App() {
     const rc = clientRef.current;
     setDocText(rc ? rc.getText() : "");
     setDocNodeCount(rc ? rc.getNodeCount() : 0);
+    setHasUnsynced(rc ? rc.hasUnsyncedOps() : false);
     setCanUndo(rc ? rc.canUndo() : false);
     setCanRedo(rc ? rc.canRedo() : false);
     setRejectedDraftText(rc ? rc.getRejectedRecoveryText() : "");
@@ -726,8 +731,9 @@ export function App() {
       const prevText = rc.getText();
       const el = textareaRef.current;
       const focused = el && document.activeElement === el;
+      const hasSelection = Boolean(focused && el && el.selectionStart !== el.selectionEnd);
       const startAnchor = focused
-        ? rc.createAnchor(rc.utf16ToOffset(el.selectionStart), "right")
+        ? rc.createAnchor(rc.utf16ToOffset(el.selectionStart), hasSelection ? "left" : "right")
         : null;
       const endAnchor = focused
         ? rc.createAnchor(rc.utf16ToOffset(el.selectionEnd), "right")
@@ -798,6 +804,11 @@ export function App() {
     confirmingRemovalRef.current.clear();
     pendingRemovalClientsRef.current.clear();
     inMemoryFallbackRef.current.clear();
+    pendingServerTitlesRef.current.clear();
+    for (const timer of renameTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    renameTimersRef.current.clear();
     setShareNoteId(null);
     setConfirmDeleteNoteId(null);
     setShareBusy(false);
@@ -892,6 +903,7 @@ export function App() {
       setNotes((prev) =>
         list.map((item) => {
           if (item.id === editingTitleIdRef.current) {
+            pendingServerTitlesRef.current.set(item.id, item.title);
             const local = prev.find((p) => p.id === item.id);
             if (local) return { ...item, title: local.title };
           }
@@ -980,19 +992,50 @@ export function App() {
     syncUiFromClient();
   }, [email, readPreflightDraft, selectedId, storageKey, syncUiFromClient]);
 
-  const resetOutboundQueue = useCallback(() => {
-    outboundChunksRef.current = [];
-    chunkInFlightRef.current = false;
+  const clearAckTimer = useCallback(() => {
+    if (ackTimerRef.current !== null) {
+      window.clearTimeout(ackTimerRef.current);
+      ackTimerRef.current = null;
+    }
   }, []);
 
-  const pumpOutboundQueue = useCallback((ws: WebSocket | null) => {
-    if (chunkInFlightRef.current || outboundChunksRef.current.length === 0) return;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const next = outboundChunksRef.current.shift()!;
-    chunkInFlightRef.current = true;
-    const out: ClientRoomMessage = { type: "ops", ops: next };
-    ws.send(JSON.stringify(out));
-  }, []);
+  const armAckTimer = useCallback(
+    (ws: WebSocket | null) => {
+      clearAckTimer();
+      if (!ws) return;
+      ackTimerRef.current = window.setTimeout(() => {
+        ackTimerRef.current = null;
+        if (roomWsRef.current !== ws) return;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }, 12_000);
+    },
+    [clearAckTimer],
+  );
+
+  const resetOutboundQueue = useCallback(() => {
+    clearAckTimer();
+    outboundChunksRef.current = [];
+    chunkInFlightRef.current = false;
+  }, [clearAckTimer]);
+
+  const pumpOutboundQueue = useCallback(
+    (ws: WebSocket | null) => {
+      if (chunkInFlightRef.current || outboundChunksRef.current.length === 0) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const maxOps = Math.min(1_000, clientRef.current?.getServerMaxOpsPerMessage() ?? 1_000);
+      const next = coalesceNextWireBatch(outboundChunksRef.current, maxOps);
+      if (!next) return;
+      chunkInFlightRef.current = true;
+      const out: ClientRoomMessage = { type: "ops", ops: next };
+      ws.send(JSON.stringify(out));
+      armAckTimer(ws);
+    },
+    [armAckTimer],
+  );
 
   const enqueueChunks = useCallback(
     (ws: WebSocket | null, chunks: FugueOp[][]) => {
@@ -1098,6 +1141,7 @@ export function App() {
         }
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(rb.resyncHello));
+          armAckTimer(ws);
         }
       };
 
@@ -1117,6 +1161,7 @@ export function App() {
         const cur = clientRef.current ?? new SyncClient({ roomId: noteId });
         clientRef.current = cur;
         ws.send(JSON.stringify(cur.createHelloMessage()));
+        armAckTimer(ws);
       };
 
       ws.onmessage = (ev) => {
@@ -1135,16 +1180,19 @@ export function App() {
             return;
           }
           if (syncMsg.type === "ack") {
+            clearAckTimer();
             chunkInFlightRef.current = false;
             const rc = clientRef.current;
             if (rc) {
               const { needsResync } = rc.onAck(syncMsg.keys);
               reconnectDelayMs = 1_000;
               persistLocalClient(noteId, rc);
+              syncUiFromClient();
               if (needsResync && ws.readyState === WebSocket.OPEN) {
                 resetOutboundQueue();
                 setWsConnected(false);
                 ws.send(JSON.stringify(rc.createHelloMessage()));
+                armAckTimer(ws);
               } else {
                 pumpOutboundQueue(ws);
               }
@@ -1170,6 +1218,7 @@ export function App() {
             prev.map((n) => {
               if (n.id !== note.id) return n;
               if (n.id === editingTitleIdRef.current) {
+                pendingServerTitlesRef.current.set(note.id, note.title);
                 return { ...note, title: n.title };
               }
               return note;
@@ -1235,6 +1284,8 @@ export function App() {
       setWsConnected(false);
     };
   }, [
+    armAckTimer,
+    clearAckTimer,
     email,
     enqueueChunks,
     online,
@@ -1246,6 +1297,18 @@ export function App() {
     selectedId,
     syncUiFromClient,
   ]);
+
+  // Warn before closing a tab with unsent edits (sessionStorage dies with the tab)
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (clientRef.current?.hasUnsyncedOps()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   // Keyboard shortcuts: Cmd/Ctrl + \ toggles sidebar
   useEffect(() => {
@@ -1317,6 +1380,19 @@ export function App() {
     if (composingRef.current) return;
     const rc = clientRef.current;
     if (!rc) return;
+    const curNote = notesRef.current.find((n) => n.id === selectedIdRef.current);
+    if (curNote?.myRole === "viewer" && online) return;
+    if (online && rc.isConnected()) {
+      const insertCount = kind === "undo" ? rc.peekUndoInsertCount() : rc.peekRedoInsertCount();
+      const effectiveMaxNodes = rc.getServerMaxNodes() ?? MAX_DOC_NODES;
+      if (insertCount > 0 && rc.getNodeCount() + insertCount > effectiveMaxNodes) {
+        setNotice({
+          kind: "denied",
+          text: `document size limit (${effectiveMaxNodes} nodes) exceeded`,
+        });
+        return;
+      }
+    }
     const prevText = rc.getText();
     const { chunks, caretAnchor } = kind === "undo" ? rc.undo() : rc.redo();
     if (caretAnchor && rc.getText() !== prevText) {
@@ -1500,15 +1576,17 @@ export function App() {
 
   const syncState: "synced" | "syncing" | "offline" = !online
     ? "offline"
-    : wsConnected
+    : wsConnected && !hasUnsynced
       ? "synced"
       : "syncing";
 
   const syncTitle = !online
     ? "Offline (edits saved locally) — click to reconnect & merge"
-    : wsConnected
-      ? "Live sync connected — click to work offline"
-      : "Connecting…";
+    : !wsConnected
+      ? "Connecting…"
+      : hasUnsynced
+        ? "Syncing edits… — click to work offline"
+        : "Live sync connected — click to work offline";
 
   const handleCreateNote = async () => {
     try {
@@ -1905,19 +1983,30 @@ export function App() {
                     editingTitleIdRef.current = activeNote.id;
                   }}
                   onBlur={() => {
-                    if (editingTitleIdRef.current === activeNote.id) {
+                    const noteId = activeNote.id;
+                    if (editingTitleIdRef.current === noteId) {
                       editingTitleIdRef.current = null;
+                    }
+                    const pendingTitle = pendingServerTitlesRef.current.get(noteId);
+                    if (pendingTitle !== undefined) {
+                      pendingServerTitlesRef.current.delete(noteId);
+                      setNotes((prev) =>
+                        prev.map((n) => (n.id === noteId ? { ...n, title: pendingTitle } : n)),
+                      );
                     }
                   }}
                   onChange={(e) => {
                     const nextTitle = e.target.value;
                     const noteId = activeNote.id;
                     editingTitleIdRef.current = noteId;
+                    pendingServerTitlesRef.current.delete(noteId);
                     setNotes((prev) =>
                       prev.map((n) => (n.id === noteId ? { ...n, title: nextTitle } : n)),
                     );
-                    if (renameTimerRef.current) window.clearTimeout(renameTimerRef.current);
-                    renameTimerRef.current = window.setTimeout(async () => {
+                    const prevTimer = renameTimersRef.current.get(noteId);
+                    if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+                    const timer = window.setTimeout(async () => {
+                      renameTimersRef.current.delete(noteId);
                       try {
                         await apiJson(`/api/notes/${encodeURIComponent(noteId)}`, {
                           method: "PATCH",
@@ -1930,6 +2019,7 @@ export function App() {
                         });
                       }
                     }, 300);
+                    renameTimersRef.current.set(noteId, timer);
                   }}
                 />
 
@@ -2077,7 +2167,7 @@ export function App() {
                 : ""}
             </span>
             <div className="header-group">
-              {canUndo && (
+              {canUndo && !(isViewer && online) && (
                 <button
                   className="ghost-text-btn"
                   onClick={() => runLocalUndoRedo("undo", true)}
@@ -2085,7 +2175,7 @@ export function App() {
                   Undo
                 </button>
               )}
-              {canRedo && (
+              {canRedo && !(isViewer && online) && (
                 <button
                   className="ghost-text-btn"
                   onClick={() => runLocalUndoRedo("redo", true)}

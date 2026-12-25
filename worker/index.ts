@@ -46,6 +46,14 @@ const encoder = new TextEncoder();
 
 // ── HTTP & Crypto Helpers ───────────────────────────────────────────────────
 
+function safeDecodeURIComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function json(value: unknown, status = 200, cookies: string[] = []): Response {
   const headers = new Headers({
     "Content-Type": "application/json",
@@ -536,7 +544,8 @@ export class UserIndex extends DurableObject<Env> {
     }
 
     if (request.method === "DELETE" && url.pathname.startsWith("/notes/")) {
-      const noteId = decodeURIComponent(url.pathname.slice("/notes/".length));
+      const noteId = safeDecodeURIComponent(url.pathname.slice("/notes/".length));
+      if (noteId === null) return json({ error: "Invalid URL encoding." }, 400);
       await this.ctx.blockConcurrencyWhile(async () => {
         if (noteId in this.notes) {
           delete this.notes[noteId];
@@ -579,116 +588,139 @@ interface SessionMeta {
 export class NoteRoom extends DurableObject<Env> {
   private meta: NoteMeta | null = null;
   private room: SyncRoom<SessionMeta> | null = null;
-  private loadError: string | null = null;
+  private loaded = false;
+  private loading: Promise<void> | null = null;
   private lastIndexSyncAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.blockConcurrencyWhile(async () => {
-      try {
-        this.ensureSchema();
-        const savedMeta = await ctx.storage.get<NoteMeta>("meta");
-        const savedLegacyDoc = await ctx.storage.get<string>("doc");
-        if (savedMeta) {
-          this.meta = savedMeta;
-          if (!savedMeta.deleted) {
-            const batches: FugueOp[][] = [];
-            const batchRows = this.ctx.storage.sql
-              .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
-              .toArray();
-            for (const row of batchRows) {
-              const parsed = parseFugueOps(JSON.parse(String(row.ops_json)), {
-                maxOps: 500_000,
-                allowLegacySurrogate: true,
-              });
-              if (!parsed) {
-                throw new Error("Corrupt fugue_batches row in SQLite storage");
-              }
-              if (parsed.length > 0) batches.push(parsed);
-            }
-            const ownerRows = this.ctx.storage.sql
-              .exec("SELECT replica_id, owner_email FROM replica_owners")
-              .toArray();
-            const owners: Array<[number, string]> = ownerRows.map((r) => [
-              Number(r.replica_id),
-              String(r.owner_email),
-            ]);
+  }
 
-            if (savedLegacyDoc !== undefined) {
-              if (typeof savedLegacyDoc !== "string") {
-                throw new Error("Corrupt legacy KV note snapshot");
-              }
-              const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
-              if (legacyDoc.pendingCount > 0) {
-                throw new Error(
-                  `Legacy note snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
-                );
-              }
-              const legacyOps = parseFugueOps(legacyDoc.getOpLog(), {
-                maxOps: 500_000,
-                allowLegacySurrogate: true,
-              });
-              if (!legacyOps) throw new Error("Corrupt operation in legacy note snapshot");
-              let opsToWrite: FugueOp[] = [];
-              if (batches.length === 0) {
-                opsToWrite = legacyOps;
-              } else if (legacyOps.length > 0) {
-                // Recovery if a previous migration committed SQLite rows but crashed before deleting "doc"
-                const existingRoom = this.createSyncRoom(savedMeta.id, batches, owners);
-                // Check shared insert IDs before discarding the KV copy.
-                const checked = existingRoom.getDoc().applyBatchChecked(legacyOps);
-                if (!checked.ok) throw new Error("Legacy note conflicts with stored operations");
-                opsToWrite = checked.applied;
-              }
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loading) {
+      this.loading = (async () => {
+        let loadErr: unknown = null;
+        await this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            this.ensureSchema();
+            const savedMeta = await this.ctx.storage.get<NoteMeta>("meta");
+            const savedLegacyDoc = await this.ctx.storage.get<string>("doc");
+            if (savedMeta) {
+              this.meta = savedMeta;
+              if (!savedMeta.deleted) {
+                const batches: FugueOp[][] = [];
+                const batchRows = this.ctx.storage.sql
+                  .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
+                  .toArray();
+                for (const row of batchRows) {
+                  const parsed = parseFugueOps(JSON.parse(String(row.ops_json)), {
+                    maxOps: 500_000,
+                    allowLegacySurrogate: true,
+                  });
+                  if (!parsed) {
+                    throw new Error("Corrupt fugue_batches row in SQLite storage");
+                  }
+                  if (parsed.length > 0) batches.push(parsed);
+                }
+                const ownerRows = this.ctx.storage.sql
+                  .exec("SELECT replica_id, owner_email FROM replica_owners")
+                  .toArray();
+                const owners: Array<[number, string]> = ownerRows.map((r) => [
+                  Number(r.replica_id),
+                  String(r.owner_email),
+                ]);
 
-              const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches;
-              const migratedRoom = this.createSyncRoom(savedMeta.id, candidateBatches, owners);
-              if (migratedRoom.getDoc().pendingCount > 0) {
-                throw new Error(
-                  `Migrated note left ${migratedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
-                );
-              }
-
-              if (opsToWrite.length > 0) {
-                const chunks = chunkOps(opsToWrite, 2_000);
-                this.ctx.storage.transactionSync(() => {
-                  for (const chunk of chunks) {
-                    this.ctx.storage.sql.exec(
-                      "INSERT INTO fugue_batches (ops_json) VALUES (?)",
-                      JSON.stringify(chunk),
+                if (savedLegacyDoc !== undefined) {
+                  if (typeof savedLegacyDoc !== "string") {
+                    throw new Error("Corrupt legacy KV note snapshot");
+                  }
+                  const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
+                  if (legacyDoc.pendingCount > 0) {
+                    throw new Error(
+                      `Legacy note snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
                     );
                   }
-                });
-              }
-              await ctx.storage.delete("doc");
-              this.room = migratedRoom;
-            } else {
-              const loadedRoom = this.createSyncRoom(savedMeta.id, batches, owners);
-              if (loadedRoom.getDoc().pendingCount > 0) {
-                throw new Error(
-                  `Stored note batches left ${loadedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
-                );
-              }
-              this.room = loadedRoom;
-            }
+                  const legacyOps = parseFugueOps(legacyDoc.getOpLog(), {
+                    maxOps: 500_000,
+                    allowLegacySurrogate: true,
+                  });
+                  if (!legacyOps) throw new Error("Corrupt operation in legacy note snapshot");
+                  let opsToWrite: FugueOp[] = [];
+                  if (batches.length === 0) {
+                    opsToWrite = legacyOps;
+                  } else if (legacyOps.length > 0) {
+                    // Recovery if a previous migration committed SQLite rows but crashed before deleting "doc"
+                    const existingRoom = this.createSyncRoom(savedMeta.id, batches, owners);
+                    // Check shared insert IDs before discarding the KV copy.
+                    const checked = existingRoom.getDoc().applyBatchChecked(legacyOps);
+                    if (!checked.ok) throw new Error("Legacy note conflicts with stored operations");
+                    opsToWrite = checked.applied;
+                  }
 
-            // Re-register any open hibernated WebSockets on DO wakeup
-            for (const ws of this.ctx.getWebSockets()) {
-              const att = this.getAttachment(ws);
-              if (!att) continue;
-              const role = savedMeta.members[att.email];
-              if (role) {
-                this.room.connect(att.sid, { email: att.email, role });
+                  const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches;
+                  const migratedRoom = this.createSyncRoom(savedMeta.id, candidateBatches, owners);
+                  if (migratedRoom.getDoc().pendingCount > 0) {
+                    throw new Error(
+                      `Migrated note left ${migratedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
+                    );
+                  }
+
+                  if (opsToWrite.length > 0) {
+                    const chunks = chunkOps(opsToWrite, 2_000);
+                    this.ctx.storage.transactionSync(() => {
+                      for (const chunk of chunks) {
+                        this.ctx.storage.sql.exec(
+                          "INSERT INTO fugue_batches (ops_json) VALUES (?)",
+                          JSON.stringify(chunk),
+                        );
+                      }
+                    });
+                  }
+                  await this.ctx.storage.delete("doc");
+                  this.room = migratedRoom;
+                } else {
+                  const loadedRoom = this.createSyncRoom(savedMeta.id, batches, owners);
+                  if (loadedRoom.getDoc().pendingCount > 0) {
+                    throw new Error(
+                      `Stored note batches left ${loadedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
+                    );
+                  }
+                  this.room = loadedRoom;
+                }
+
+                // Re-register any open hibernated WebSockets on DO wakeup
+                for (const ws of this.ctx.getWebSockets()) {
+                  const att = this.getAttachment(ws);
+                  if (!att) continue;
+                  const role = savedMeta.members[att.email];
+                  if (role) {
+                    this.room.connect(att.sid, { email: att.email, role });
+                  }
+                }
               }
             }
+            this.loaded = true;
+          } catch (err) {
+            // NEVER throw out of blockConcurrencyWhile (which aborts the DO gate) and
+            // NEVER silently replace a failed doc load with an empty doc.
+            this.meta = null;
+            this.room = null;
+            this.loaded = false;
+            loadErr = err;
           }
+        });
+        if (loadErr !== null) {
+          const detail = loadErr instanceof Error ? loadErr.message : String(loadErr);
+          console.error("NoteRoom failed to load saved state:", detail);
+          throw loadErr;
         }
-      } catch (err) {
-        // NEVER silently replace a failed doc load with an empty doc
-        this.loadError = err instanceof Error ? err.message : String(err);
-        console.error("NoteRoom failed to load saved state:", this.loadError);
-      }
-    });
+      })().catch((err) => {
+        this.loading = null;
+        throw err;
+      });
+    }
+    return this.loading;
   }
 
   private ensureSchema() {
@@ -875,9 +907,19 @@ export class NoteRoom extends DurableObject<Env> {
       }
       return;
     }
-    if (!this.meta || this.meta.deleted || !this.room || this.loadError) {
+    try {
+      await this.ensureLoaded();
+    } catch {
       try {
-        ws.close(1008, this.loadError ? "Note storage error" : "Note unavailable");
+        ws.close(1011, "Note storage error");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (!this.meta || this.meta.deleted || !this.room) {
+      try {
+        ws.close(1008, "Note unavailable");
       } catch {
         // ignore
       }
@@ -941,7 +983,7 @@ export class NoteRoom extends DurableObject<Env> {
         att.sid,
         msg.ops,
         (newlyApplied, { newReplicaOwners }) => {
-          if (!this.meta || this.meta.deleted || this.loadError) {
+          if (!this.meta || this.meta.deleted || !this.loaded) {
             throw new Error("Note unavailable");
           }
           this.ctx.storage.transactionSync(() => {
@@ -1033,7 +1075,9 @@ export class NoteRoom extends DurableObject<Env> {
     const url = new URL(request.url);
     const viewerEmail = (request.headers.get("X-Viewer-Email") || "").trim().toLowerCase();
 
-    if (this.loadError) {
+    try {
+      await this.ensureLoaded();
+    } catch {
       return json({ error: "Failed to load note state from durable storage." }, 500);
     }
 
@@ -1067,7 +1111,18 @@ export class NoteRoom extends DurableObject<Env> {
         ? await request.text()
         : "";
     if (raw.length > MAX_BYTES) return json({ error: "Payload too large." }, 413);
-    const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    let body: Record<string, unknown> = {};
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return json({ error: "Invalid JSON object." }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return json({ error: "Invalid JSON." }, 400);
+      }
+    }
 
     // ── Create Note ──────────────────────────────────────────────
     if (request.method === "POST" && url.pathname === "/init") {
@@ -1176,7 +1231,9 @@ export class NoteRoom extends DurableObject<Env> {
       if (myRole !== "owner") {
         return json({ error: "Only note owners can remove collaborators." }, 403);
       }
-      const targetEmail = normalizeEmail(decodeURIComponent(url.pathname.slice("/members/".length)));
+      const decodedEmail = safeDecodeURIComponent(url.pathname.slice("/members/".length));
+      if (decodedEmail === null) return json({ error: "Invalid URL encoding." }, 400);
+      const targetEmail = normalizeEmail(decodedEmail);
       if (!targetEmail || !(targetEmail in this.meta.members)) {
         return json({ error: "Collaborator not found." }, 404);
       }
@@ -1443,7 +1500,10 @@ export default {
     // Note-scoped routes: /api/notes/:id[/...]
     const noteMatch = /^\/api\/notes\/([^/]+)(\/.*)?$/.exec(url.pathname);
     if (noteMatch) {
-      const noteId = decodeURIComponent(noteMatch[1]);
+      const noteId = safeDecodeURIComponent(noteMatch[1]);
+      if (noteId === null || noteId.length === 0) {
+        return json({ error: "Invalid note ID encoding." }, 400);
+      }
       const subpath = noteMatch[2] || "";
       const stub = env.NOTE_ROOMS.get(env.NOTE_ROOMS.idFromName(noteId));
 
@@ -1491,6 +1551,9 @@ export default {
 
       const memberDel = /^\/members\/([^/]+)$/.exec(subpath);
       if (request.method === "DELETE" && memberDel) {
+        if (safeDecodeURIComponent(memberDel[1]) === null) {
+          return json({ error: "Invalid member email encoding." }, 400);
+        }
         return stub.fetch(`https://room/members/${memberDel[1]}`, {
           method: "DELETE",
           headers: { "X-Viewer-Email": viewerEmail },

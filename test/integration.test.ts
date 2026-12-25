@@ -1410,6 +1410,24 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
     assert.equal(conflictAfterRestart, 500);
     assert.equal(conflict.doc, legacySavedDoc);
     assert.deepEqual(conflict.batches, [conflictingBatch]);
+
+    // Batch B: malformed JSON and malformed URL encoding return 400 (never 500!)
+    const mfBad = makeProd();
+    try {
+      const badJsonRes = await mfBad.dispatchFetch("http://127.0.0.1:8787/api/notes/nlegacy1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: jar.header() },
+        body: "{bad json",
+      });
+      assert.equal(badJsonRes.status, 400, "Malformed JSON body must return 400");
+
+      const badUriRes = await mfBad.dispatchFetch("http://127.0.0.1:8787/api/notes/%", {
+        headers: { Cookie: jar.header() },
+      });
+      assert.equal(badUriRes.status, 400, "Malformed URI encoding must return 400");
+    } finally {
+      await mfBad.dispose();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

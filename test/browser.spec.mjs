@@ -1369,6 +1369,187 @@ try {
     console.log("ok   chorus browser test 16: Share modal pinned to noteId prevents double-delete and co-owner retargeting");
   }
 
+  // ── Test 17 (Batch B #6): Non-empty selection stays on "world" when peer inserts "big " before it ──
+  {
+    await createAndShareNote(pageA, "Selection Bias Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Selection Bias Note");
+
+    const taA = pageA.locator("textarea.paper-body");
+    const taB = pageB.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.insertText("hello world");
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "hello world",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // Alice selects "world" [6, 11]
+    await taA.focus();
+    await pageA.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(6, 11));
+
+    // Bob inserts "big " right before "world" -> "hello big world"
+    await taB.focus();
+    await pageB.evaluate(() => document.querySelector("textarea.paper-body").setSelectionRange(6, 6));
+    await pageB.keyboard.insertText("big ");
+    await pageA.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "hello big world",
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    const selected = await pageA.evaluate(() => {
+      const el = document.querySelector("textarea.paper-body");
+      return el.value.slice(el.selectionStart, el.selectionEnd);
+    });
+    assert.equal(selected, "world", `Selection expanded over peer's insert: ${JSON.stringify(selected)}`);
+
+    await pageA.keyboard.insertText("earth");
+    await pageB.waitForFunction(
+      () => document.querySelector("textarea.paper-body")?.value === "hello big earth",
+      undefined,
+      { timeout: 10_000 },
+    );
+    console.log("ok   chorus browser test 17: non-empty selection stayed on 'world' when peer inserted 'big ' before it");
+  }
+
+  // ── Test 18 (Batch B #4 & #5): Queued typing coalesces under latency & shows 'Syncing edits…' until acked ──
+  {
+    const slowNote = await createAndShareNote(pageA, "Coalesce Syncing Note", null);
+    let opsMsgCount = 0;
+    await pageA.routeWebSocket(new RegExp(`/api/notes/${slowNote.id}/ws`), (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((msg) => {
+        try {
+          const parsed = JSON.parse(String(msg));
+          if (parsed.type === "ops") {
+            opsMsgCount += 1;
+            setTimeout(() => server.send(msg), 120);
+            return;
+          }
+        } catch {
+          // ignore
+        }
+        server.send(msg);
+      });
+      server.onMessage((msg) => ws.send(msg));
+    });
+
+    // Reconnect through the delayed WS route
+    await pageA.locator('button[title*="Live sync connected"]').click();
+    await pageA.locator('button[title*="Offline"]').click();
+    await pageA.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    await pageA.keyboard.type("b".repeat(25), { delay: 5 });
+
+    // Status button MUST show "Syncing edits…" while ops are unacked
+    await pageA.locator('button[title*="Syncing edits"]').waitFor({ timeout: 3_000 });
+    // And return to "Live sync connected" once acked
+    await pageA.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+
+    const srv = await pageA.evaluate(async (id) => {
+      const r = await fetch(`/api/notes/${encodeURIComponent(id)}`);
+      return await r.json();
+    }, slowNote.id);
+    assert.equal(srv.text, "b".repeat(25));
+    assert.ok(
+      opsMsgCount <= 8,
+      `Expected coalesced ops messages (<= 8 for 25 rapid keystrokes), sent ${opsMsgCount}`,
+    );
+    console.log(`ok   chorus browser test 18: 25 rapid keystrokes coalesced into ${opsMsgCount} msgs & showed 'Syncing edits…'`);
+  }
+
+  // ── Test 19 (Batch B Viewer Undo + Cap Undo): Downgraded viewer hides Undo; cap undo keeps undo stack ──
+  {
+    const roleNote = await createAndShareNote(pageA, "Viewer Undo Note", "bob@example.com");
+    await openNoteInSidebar(pageB, "Viewer Undo Note");
+
+    const taB = pageB.locator("textarea.paper-body");
+    await taB.focus();
+    await pageB.keyboard.type("hello");
+    await pageB.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+    await pageB.getByRole("button", { name: "Undo", exact: true }).waitFor({ state: "visible", timeout: 5_000 });
+
+    // Alice downgrades Bob to viewer -> Undo button MUST disappear!
+    await pageA.evaluate(async (id) => {
+      await fetch(`/api/notes/${encodeURIComponent(id)}/members`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "bob@example.com", role: "viewer" }),
+      });
+    }, roleNote.id);
+    await pageB.getByRole("button", { name: "Undo", exact: true }).waitFor({ state: "hidden", timeout: 10_000 });
+
+    // Cap Undo preflight: fill note to 11,999 chars, delete 1 char, then fill back to 11,999 (12,000 nodes),
+    // wait — deleting 1 char makes 11,998 visible / 12,000 total nodes -> undoing that delete needs +1 node (12,001 > 12,000)!
+    const capUndoNote = await createAndShareNote(pageA, "Cap Undo Note", null);
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    for (const len of [4000, 4000, 3999]) {
+      await pageA.keyboard.insertText("q".repeat(len));
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    await pageA.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+    await pageA.keyboard.press("Backspace");
+    await pageA.locator('button[title*="Live sync connected"]').waitFor({ timeout: 10_000 });
+    assert.equal((await taA.inputValue()).length, 11_998);
+
+    // Click Undo -> preflight MUST block cleanly with notice and KEEP the Undo button (undo stack NOT wiped!)
+    await pageA.getByRole("button", { name: "Undo", exact: true }).click();
+    await pageA.getByText(/document size limit/i).waitFor({ state: "visible", timeout: 5_000 });
+    assert.equal(await pageA.getByRole("button", { name: "Undo", exact: true }).isVisible(), true);
+    assert.equal((await taA.inputValue()).length, 11_998);
+    console.log("ok   chorus browser test 19: downgraded viewer hides Undo & undo at node cap preserves undo history");
+  }
+
+  // ── Test 20 (Batch B Title races): Renaming 2 notes within 100ms saves both; focused title updates on blur ──
+  {
+    const n1 = await createAndShareNote(pageA, "Title First", null);
+    const n2 = await createAndShareNote(pageA, "Title Second", "bob@example.com");
+
+    // Rename n1 then switch and rename n2 within 100ms (< 300ms debounce!)
+    await openNoteInSidebar(pageA, "Title First");
+    await pageA.locator("input.paper-title").fill("Title First Renamed");
+    await openNoteInSidebar(pageA, "Title Second");
+    await pageA.locator("input.paper-title").fill("Title Second Renamed");
+
+    // Wait for both debounced PATCHes to settle and verify BOTH persisted on the server!
+    await pageA.waitForFunction(
+      async ({ id1, id2 }) => {
+        const [r1, r2] = await Promise.all([
+          fetch(`/api/notes/${encodeURIComponent(id1)}`).then((r) => r.json()),
+          fetch(`/api/notes/${encodeURIComponent(id2)}`).then((r) => r.json()),
+        ]);
+        return r1.note?.title === "Title First Renamed" && r2.note?.title === "Title Second Renamed";
+      },
+      { id1: n1.id, id2: n2.id },
+      { timeout: 10_000 },
+    );
+
+    // Bob opens n2 and focuses the title field WITHOUT typing; Alice renames it -> Bob blurs -> title updates!
+    await openNoteInSidebar(pageB, "Title Second Renamed");
+    await pageB.locator("input.paper-title").focus();
+    await pageA.locator("input.paper-title").fill("Title Peer Updated");
+    await pageA.waitForFunction(
+      async (id) => {
+        const r = await fetch(`/api/notes/${encodeURIComponent(id)}`).then((x) => x.json());
+        return r.note?.title === "Title Peer Updated";
+      },
+      n2.id,
+      { timeout: 10_000 },
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    await pageB.locator("input.paper-title").blur();
+    await pageB.waitForFunction(
+      () => document.querySelector("input.paper-title")?.value === "Title Peer Updated",
+      undefined,
+      { timeout: 5_000 },
+    );
+    console.log("ok   chorus browser test 20: rapid dual title renames both saved & peer rename applied cleanly on blur");
+  }
+
   await ctxA.close();
   await ctxB.close();
 } finally {
