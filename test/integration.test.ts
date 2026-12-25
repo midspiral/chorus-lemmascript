@@ -3,10 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { FugueDoc, type FugueOp } from "fugue-lemmascript";
+import { chunkOps, FugueDoc, SyncClient, type FugueOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { IndexServerMessage, NoteSummary, ServerRoomMessage } from "../src/protocol.js";
-import { chunkOps, RoomClient } from "../src/roomClient.js";
 
 class CookieJar {
   private cookies = new Map<string, string>();
@@ -102,7 +101,7 @@ class WsInbox<T> {
   }
 }
 
-test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 401/403/last-owner, all 4 RoomClient regressions, node-cap deletes, caret remap, undo, and restart persistence", async () => {
+test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 401/403/last-owner, SyncClient/SyncRoom sync, clones without Web Locks, replica_owners spoofing, node-cap deletes, caret, undo, and restart persistence", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chorus-cf-"));
   const make = () =>
     new Miniflare({
@@ -166,14 +165,26 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     return devCode;
   }
 
-  async function sendAndAck(ws: WsInbox<ServerRoomMessage>, rc: RoomClient, ops: FugueOp[]) {
+  async function sendAndAck(ws: WsInbox<ServerRoomMessage>, rc: SyncClient, ops: FugueOp[]) {
     ws.send({ type: "ops", ops });
     const ack = (await ws.nextWhere((m) => m.type === "ack")) as Extract<
       ServerRoomMessage,
       { type: "ack" }
     >;
-    rc.onAck(ack.keys);
+    const { needsResync } = rc.onAck(ack.keys);
+    assert.equal(needsResync, false);
     return ack;
+  }
+
+  async function handshake(ws: WsInbox<ServerRoomMessage>, rc: SyncClient) {
+    ws.send(rc.createHelloMessage());
+    const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    const res = rc.onWelcome(welcome);
+    assert.equal(res.mismatch, null);
+    return { welcome, ...res };
   }
 
   try {
@@ -383,73 +394,64 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(pushedToBob.notes[0].myRole, "editor");
     bobIndexWs.close();
 
-    // 4. Edit before welcome + pre-welcome caret anchor preservation!
-    const aliceClient = new RoomClient();
+    // 4. Edit before welcome + pre-welcome caret anchor preservation (zero remapping!)
+    const aliceClient = new SyncClient({ roomId: note.id });
     const aliceWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${note.id}/ws`);
-    aliceWs.send({ type: "sync", syncState: aliceClient.getSyncStateForHandshake() });
-    const aliceWelcome = (await aliceWs.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    aliceClient.onWelcome(aliceWelcome);
-    assert.equal(aliceClient.getAssignedReplicaId(), 2);
+    await handshake(aliceWs, aliceClient);
 
     const { opsToSend: helloOps } = aliceClient.insert(0, "hello");
     await sendAndAck(aliceWs, aliceClient, helloOps);
 
     // Brand-new Bob edits BEFORE connecting / receiving welcome, with caret inside "BOB" (after "B")
-    const bobClient = new RoomClient();
+    const bobClient = new SyncClient({ roomId: note.id });
+    assert.notEqual(bobClient.getReplicaId(), aliceClient.getReplicaId());
     const preWelcome = bobClient.insert(0, "BOB");
     assert.equal(preWelcome.opsToSend.length, 0);
     const preAnchor = bobClient.createAnchor(1, "right"); // right after first 'B'
 
     const bobWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
-    const bobWelcome = (await bobWs.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    assert.equal(bobWelcome.replicaId, 3);
-    const { opsToSend: bobReIdedOps, remapAnchor } = bobClient.onWelcome(bobWelcome);
-    assert.equal(bobReIdedOps.length, 3);
+    const { opsToSend: bobPreOps } = await handshake(bobWs, bobClient);
+    assert.equal(bobPreOps.length, 3);
     assert.ok(
-      bobReIdedOps.every((op) => op.tag === "insert" && op.id.replica === 3),
-      "Re-IDed pre-welcome ops must carry server-assigned replicaId 3!",
+      bobPreOps.every((op) => op.tag === "insert" && op.id.replica === bobClient.getReplicaId()),
+      "Pre-welcome ops keep Bob's immutable 52-bit replicaId!",
     );
-    // Remapped anchor stays pinned right after 'B' (offset 6 in "helloBOB"), NEVER jumped to end (8)!
-    assert.equal(bobClient.getText(), "helloBOB");
-    assert.equal(bobClient.resolveAnchor(remapAnchor(preAnchor)), 6);
 
-    await sendAndAck(bobWs, bobClient, bobReIdedOps);
+    // Anchor stays pinned right after 'B' automatically without any remapping!
+    const merged4 = bobClient.getText();
+    assert.ok(
+      merged4 === "helloBOB" || merged4 === "BOBhello",
+      `Expected non-interleaved merge, got ${JSON.stringify(merged4)}`,
+    );
+    assert.equal(bobClient.resolveAnchor(preAnchor), merged4.indexOf("BOB") + 1);
+
+    await sendAndAck(bobWs, bobClient, bobPreOps);
     const aliceGotBob = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
       { type: "ops" }
     >;
     aliceClient.onRemoteOps(aliceGotBob.ops);
 
-    assert.equal(aliceClient.getText(), "helloBOB");
-    assert.equal(bobClient.getText(), "helloBOB");
+    assert.equal(aliceClient.getText(), merged4);
+    assert.equal(bobClient.getText(), merged4);
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
 
-    // 5. Blocking Bug #1 regression: Cloned tab when first tab closes BEFORE clone connects!
-    //    `bobTab2` loads `bobClient.save()` (replicaId MUST be null), `bobClient` closes first,
-    //    BOTH tabs edit offline -> BOTH get distinct fresh replicaIds and converge bit-for-bit!
-    const bobTab2 = RoomClient.load(bobClient.save());
-    assert.equal(bobTab2.getAssignedReplicaId(), null, "Cloned tab must NEVER restore replicaId!");
+    // 5. Cloned tab WITHOUT Web Locks: `bobTab2` loads `bobClient.save()` -> mints a brand-new
+    //    52-bit replicaId for new edits even if tab1 closes before clone connects!
+    const bobTab2 = SyncClient.load(bobClient.save(), { roomId: note.id });
+    assert.notEqual(
+      bobTab2.getReplicaId(),
+      bobClient.getReplicaId(),
+      "Cloned tab must mint a fresh 52-bit replicaId!",
+    );
 
     bobWs.close();
     bobClient.onDisconnect();
-    bobClient.insert(8, "X");
-    bobTab2.insert(8, "P");
+    bobClient.insert(bobClient.getDoc().length, "X");
+    bobTab2.insert(bobTab2.getDoc().length, "P");
 
     const bobTab2Ws = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobTab2Ws.send({ type: "sync", syncState: bobTab2.getSyncStateForHandshake() });
-    const tab2Welcome = (await bobTab2Ws.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    assert.equal(tab2Welcome.replicaId, 4, "Clone must get fresh replicaId 4 even after tab1 closed!");
-    const { opsToSend: tab2Ops } = bobTab2.onWelcome(tab2Welcome);
+    const { opsToSend: tab2Ops } = await handshake(bobTab2Ws, bobTab2);
     await sendAndAck(bobTab2Ws, bobTab2, tab2Ops);
     const aliceGotP = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
@@ -458,13 +460,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     aliceClient.onRemoteOps(aliceGotP.ops);
 
     const bobWs2 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs2.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
-    const bobReWelcome = (await bobWs2.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    assert.equal(bobReWelcome.replicaId, 5, "Reconnecting tab1 must get fresh replicaId 5!");
-    const { opsToSend: bobXOps } = bobClient.onWelcome(bobReWelcome);
+    const { opsToSend: bobXOps } = await handshake(bobWs2, bobClient);
     await sendAndAck(bobWs2, bobClient, bobXOps);
     const aliceGotX = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
@@ -477,26 +473,25 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     aliceClient.onRemoteOps(aliceGotX.ops);
     bobTab2.onRemoteOps(tab2GotX.ops);
 
-    assert.equal(aliceClient.getText(), "helloBOBPX");
+    const merged5 = aliceClient.getText();
+    assert.ok(
+      merged5 === `${merged4}PX` || merged5 === `${merged4}XP`,
+      `Unexpected cloned-tab merge: ${JSON.stringify(merged5)}`,
+    );
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobClient.getDoc()), true);
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobTab2.getDoc()), true);
     bobTab2Ws.close();
 
-    // 6. Blocking Bug #2 regression: Silent connection drop loses NO in-flight edits!
+    // 6. Silent connection drop loses NO in-flight edits!
     //    `bobClient` is connected, underlying WS dies silently, Bob types " world" while
     //    still thinking `connected === true`, then disconnects and reconnects -> preserved!
     bobWs2.close();
-    const { opsToSend: lostInFlight } = bobClient.insert(10, " world");
+    const { opsToSend: lostInFlight } = bobClient.insert(bobClient.getDoc().length, " world");
     assert.equal(lostInFlight.length, 6, "In-flight edit while connected produces opsToSend");
     bobClient.onDisconnect();
 
     const bobWs3 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs3.send({ type: "sync", syncState: bobClient.getSyncStateForHandshake() });
-    const bobDropWelcome = (await bobWs3.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    const { opsToSend: recoveredOps } = bobClient.onWelcome(bobDropWelcome);
+    const { opsToSend: recoveredOps } = await handshake(bobWs3, bobClient);
     assert.equal(recoveredOps.length, 6, "All 6 in-flight chars must survive silent drop!");
     await sendAndAck(bobWs3, bobClient, recoveredOps);
     const aliceGotWorld = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
@@ -504,8 +499,9 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     aliceClient.onRemoteOps(aliceGotWorld.ops);
-    assert.equal(aliceClient.getText(), "helloBOBPX world");
-    assert.equal(bobClient.getText(), "helloBOBPX world");
+    const merged6 = `${merged5} world`;
+    assert.equal(aliceClient.getText(), merged6);
+    assert.equal(bobClient.getText(), merged6);
 
     // 6b. Reload-before-ack regression: Bob sends "!" which reaches the server,
     //     but Bob reloads from sessionStorage BEFORE receiving `ack` -> MUST stay "!" (never "!!")!
@@ -518,22 +514,17 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     aliceClient.onRemoteOps(aliceGotUnackedBang.ops);
-    assert.equal(aliceClient.getText(), "helloBOBPX world!");
+    assert.equal(aliceClient.getText(), `${merged6}!`);
     bobWs3.close();
 
-    const bobReloaded = RoomClient.load(snapshotBeforeAck);
+    const bobReloaded = SyncClient.load(snapshotBeforeAck, { roomId: note.id });
     const bobWsReload = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWsReload.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
-    const reloadWelcome = (await bobWsReload.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    const { opsToSend: reloadResend } = bobReloaded.onWelcome(reloadWelcome);
+    const { opsToSend: reloadResend } = await handshake(bobWsReload, bobReloaded);
     assert.equal(reloadResend.length, 0, "Already-committed op must NOT be re-sent after reload!");
-    assert.equal(bobReloaded.getText(), "helloBOBPX world!");
+    assert.equal(bobReloaded.getText(), `${merged6}!`);
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobReloaded.getDoc()), true);
 
-    // Undo the "!" cleanly so the remaining tests continue from "helloBOBPX world"
+    // Delete the "!" cleanly so the remaining tests continue from `merged6`
     const { opsToSend: delReloadBang } = bobReloaded.delete(bobReloaded.getDoc().length - 1, 1);
     await sendAndAck(bobWsReload, bobReloaded, delReloadBang);
     const aliceGotDelBang = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
@@ -541,27 +532,23 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     aliceClient.onRemoteOps(aliceGotDelBang.ops);
-    assert.equal(aliceClient.getText(), "helloBOBPX world");
-    // Continue section 7 using the reloaded Bob client/socket
+    assert.equal(aliceClient.getText(), merged6);
     const bobWs3Next = bobWsReload;
 
-    // 7. Blocking Bug #3 regression: Offline delete NEVER deletes Alice's concurrent text!
-    //    Bob goes offline and deletes "hello" (index 0..5); Alice prepends "ALICE " ->
-    //    must converge to "ALICE BOBPX world" (Alice's text completely intact!).
+    // 7. Offline delete NEVER deletes Alice's concurrent text!
+    //    Bob goes offline and deletes "hello"; Alice prepends "ALICE " ->
+    //    must converge with Alice's text completely intact!
     bobWs3Next.close();
     bobReloaded.onDisconnect();
-    bobReloaded.delete(0, 5); // deletes "hello"
+    const helloIdx = bobReloaded.getText().indexOf("hello");
+    assert.ok(helloIdx >= 0);
+    bobReloaded.delete(helloIdx, 5); // deletes "hello"
 
     const { opsToSend: alicePrefixOps } = aliceClient.insert(0, "ALICE ");
     await sendAndAck(aliceWs, aliceClient, alicePrefixOps);
 
     const bobWs4 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs4.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
-    const bobDelWelcome = (await bobWs4.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    const { opsToSend: bobDelOps } = bobReloaded.onWelcome(bobDelWelcome);
+    const { opsToSend: bobDelOps } = await handshake(bobWs4, bobReloaded);
     assert.equal(bobDelOps.length, 5);
     assert.ok(bobDelOps.every((op) => op.tag === "delete"));
     await sendAndAck(bobWs4, bobReloaded, bobDelOps);
@@ -572,13 +559,14 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     >;
     aliceClient.onRemoteOps(aliceGotDel.ops);
 
-    assert.equal(aliceClient.getText(), "ALICE BOBPX world");
-    assert.equal(bobReloaded.getText(), "ALICE BOBPX world");
+    const merged7 = `ALICE ${merged6.replace("hello", "")}`;
+    assert.equal(aliceClient.getText(), merged7);
+    assert.equal(bobReloaded.getText(), merged7);
     assert.equal(FugueDoc.treesEqual(aliceClient.getDoc(), bobReloaded.getDoc()), true);
 
-    // 8. Blocking Bug #4 regression: Missing causal parent rejected (never buffered as orphan)
-    //    + replica spoofing + oversized batch + rollback clears replicaId so reconnect gets fresh ID!
-    const bobRepBeforeRej = bobReloaded.getAssignedReplicaId()!;
+    // 8. Missing causal parent rejected + cross-user replica ownership spoofing rejected
+    //    + oversized batch rejected + post-rejection resyncHello on SAME socket preserves counter floor!
+    const bobRepBeforeRej = bobReloaded.getReplicaId();
     const orphanOp: FugueOp = {
       tag: "insert",
       id: { replica: bobRepBeforeRej, counter: 500 },
@@ -591,11 +579,12 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.ok(orphanRej.reason.includes("Missing causal parent"));
+    assert.equal(orphanRej.reason, "non-causal or conflicting ops");
 
+    // Cross-user spoofing: Bob forging an insert using Alice's 52-bit replicaId MUST be rejected!
     const spoofOp: FugueOp = {
       tag: "insert",
-      id: { replica: 2, counter: 999 },
+      id: { replica: aliceClient.getReplicaId(), counter: 999 },
       parent: { replica: 0, counter: 0 },
       side: "right",
       value: "Z",
@@ -605,7 +594,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.ok(spoofRej.reason.includes("Replica ID mismatch"));
+    assert.equal(spoofRej.reason, "replica ownership mismatch");
 
     const hugeOps: FugueOp[] = Array.from({ length: 4001 }, (_, i) => ({
       tag: "insert" as const,
@@ -619,24 +608,24 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.ok(hugeRej.reason.includes("too large"));
+    assert.equal(hugeRej.reason, "batch size limit (4000 ops) exceeded");
 
-    // Client handles rollback -> clears replicaId & disconnects -> reconnect gets strictly fresh ID!
-    bobReloaded.onRejected(orphanRej);
-    assert.equal(bobReloaded.getAssignedReplicaId(), null);
+    // Client handles rollback -> sends resyncHello on the SAME open socket -> stays synced!
+    const rb = bobReloaded.onRejected(orphanRej);
+    assert.equal(rb.ignored, false);
     assert.equal(bobReloaded.isConnected(), false);
-    bobWs4.close();
-
-    const bobWs5 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
-    bobWs5.send({ type: "sync", syncState: bobReloaded.getSyncStateForHandshake() });
-    const bobAfterRejWelcome = (await bobWs5.nextWhere((m) => m.type === "welcome")) as Extract<
+    assert.equal(bobReloaded.isAwaitingResync(), true);
+    bobWs4.send(rb.resyncHello);
+    const resyncWelcome = (await bobWs4.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
-    assert.ok(bobAfterRejWelcome.replicaId > bobRepBeforeRej);
-    bobReloaded.onWelcome(bobAfterRejWelcome);
+    const wAfterRej = bobReloaded.onWelcome(resyncWelcome);
+    assert.equal(wAfterRej.mismatch, null);
+    assert.equal(bobReloaded.isConnected(), true);
+    const bobWs5 = bobWs4;
 
-    // 9. Collaborative Undo + Anchored Caret + Durable Object restart persistence
+    // 9. Collaborative Undo + Anchored Caret
     const aliceAnchor = aliceClient.createAnchor(5, "right"); // after "ALICE"
     const { opsToSend: bangOps } = aliceClient.insert(5, "!");
     await sendAndAck(aliceWs, aliceClient, bangOps);
@@ -645,7 +634,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     bobReloaded.onRemoteOps(bobGotBang.ops);
-    assert.equal(aliceClient.getText(), "ALICE! BOBPX world");
+    assert.equal(aliceClient.getText(), `ALICE!${merged7.slice(5)}`);
     assert.equal(aliceClient.resolveAnchor(aliceAnchor), 5);
 
     const { opsToSend: undoOps } = aliceClient.undo();
@@ -655,10 +644,10 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     bobReloaded.onRemoteOps(bobGotUndo.ops);
-    assert.equal(aliceClient.getText(), "ALICE BOBPX world");
-    assert.equal(bobReloaded.getText(), "ALICE BOBPX world");
+    assert.equal(aliceClient.getText(), merged7);
+    assert.equal(bobReloaded.getText(), merged7);
 
-    // 9b. Emoji code-point sync + UTF-16 caret preservation (fugue-lemmascript@468d414)
+    // 9b. Emoji code-point sync + UTF-16 caret preservation
     const { opsToSend: emojiOps } = aliceClient.insert(aliceClient.getDoc().length, " 🚀");
     assert.equal(emojiOps.length, 2, "Space + 🚀 must be 2 code-point ops");
     await sendAndAck(aliceWs, aliceClient, emojiOps);
@@ -667,27 +656,27 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       { type: "ops" }
     >;
     bobReloaded.onRemoteOps(bobGotEmoji.ops);
-    assert.equal(aliceClient.getText(), "ALICE BOBPX world 🚀");
-    assert.equal(bobReloaded.getText(), "ALICE BOBPX world 🚀");
-    // Caret right after "🚀" in UTF-16 is length 21, which maps to node offset 20 and back to 21!
+    const finalMainText = `${merged7} 🚀`;
+    assert.equal(aliceClient.getText(), finalMainText);
+    assert.equal(bobReloaded.getText(), finalMainText);
     const utf16End = aliceClient.getText().length;
     const emojiEndAnchor = aliceClient.createAnchor(aliceClient.utf16ToOffset(utf16End), "right");
     assert.equal(aliceClient.offsetToUtf16(aliceClient.resolveAnchor(emojiEndAnchor)), utf16End);
 
-    // 9c. Server rejects left-of-root insert in multi-op batch & ignores malformed syncState
+    // 9c. Server rejects left-of-root insert in multi-op batch & ignores malformed hello syncState
     const badBatchWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${note.id}/ws`);
     badBatchWs.send({
-      type: "sync",
+      type: "hello",
       syncState: { vv: { bad: 1 }, dots: ["not-a-dot"], deleted: [] },
     });
-    const probeClient = new RoomClient();
-    badBatchWs.send({ type: "sync", syncState: probeClient.getSyncStateForHandshake() });
-    const badBatchWelcome = (await badBatchWs.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    probeClient.onWelcome(badBatchWelcome);
-    const repId = badBatchWelcome.replicaId;
+    const probeClient = new SyncClient({ roomId: note.id });
+    await handshake(badBatchWs, probeClient);
+    const presenceBeforeClose = (await badBatchWs.nextWhere(
+      (m) => m.type === "presence",
+    )) as Extract<ServerRoomMessage, { type: "presence" }>;
+    assert.equal(presenceBeforeClose.peers.length, 3);
+
+    const repId = probeClient.getReplicaId();
     badBatchWs.send({
       type: "ops",
       ops: [
@@ -711,7 +700,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.equal(badBatchRej.reason, "Invalid CRDT operation.");
+    assert.equal(badBatchRej.reason, "invalid ops payload");
     // Drain any queued presence messages from before closing so 9d strictly observes the close broadcast!
     aliceWs.drain();
     badBatchWs.close();
@@ -721,13 +710,13 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       (m) => m.type === "presence",
     )) as Extract<ServerRoomMessage, { type: "presence" }>;
     assert.equal(
-      presAfterClose.peers.some((p) => p.replicaId === repId),
-      false,
-      "Closed peer must be excluded immediately from presence broadcast",
+      presAfterClose.peers.length,
+      2,
+      "Closed peer must be excluded immediately from presence broadcast (3 -> 2 peers)",
     );
 
     // 9e. Local undo/redo returns exact UTF-16 caretAnchor (ASCII mid-string + emoji)
-    const caretClient = new RoomClient();
+    const caretClient = new SyncClient({ roomId: "local-caret" });
     caretClient.applyLocalText("hello world");
     caretClient.applyLocalText("hello! world");
     const undoMid = caretClient.undo();
@@ -739,7 +728,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.ok(redoMid.caretAnchor);
     assert.equal(caretClient.offsetToUtf16(caretClient.resolveAnchor(redoMid.caretAnchor)), 6);
 
-    const emojiCaretClient = new RoomClient();
+    const emojiCaretClient = new SyncClient({ roomId: "local-emoji" });
     emojiCaretClient.applyLocalText("abc");
     emojiCaretClient.applyLocalText("😀abc");
     const emojiUndo = emojiCaretClient.undo();
@@ -758,8 +747,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     );
 
     // 9f-fuzz. Multi-step undo/redo fuzz test (600 randomized runs + exact Delete-twice regression)
-    // Exact regression: "hi there" -> Delete twice at index 0 -> Ctrl+Z twice -> MUST be "hi there" (never "ih there"!)
-    const delTwice = new RoomClient();
+    const delTwice = new SyncClient({ roomId: "local-del" });
     delTwice.insert(0, "hi there");
     delTwice.delete(0, 1);
     delTwice.delete(0, 1);
@@ -781,7 +769,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     };
     const alphabet = ["a", "b", "c", "d", " ", "x", "y", "z"];
     for (let run = 0; run < 600; run++) {
-      const rc = new RoomClient();
+      const rc = new SyncClient({ roomId: `fuzz-${run}` });
       const history: string[] = [""];
       let cursor = 0;
       const steps = 12 + rand(12);
@@ -828,7 +816,6 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
           `Undo/redo fuzz mismatch on run ${run}, step ${step}`,
         );
       }
-      // Unwind all the way back to "" and redo all the way forward
       while (cursor > 0) {
         rc.undo();
         cursor -= 1;
@@ -841,90 +828,67 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       }
     }
 
-    // 9f. Undo/redo survives reconnect AND offline re-IDing!
+    // 9f. Undo/redo survives reconnect automatically (zero op remapping)!
     const undoNoteRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Undo Reconnect Note" }),
     });
     const undoNote = (await undoNoteRes.json()) as NoteSummary;
-    const uClient = new RoomClient();
+    const uClient = new SyncClient({ roomId: undoNote.id });
     const uWs1 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${undoNote.id}/ws`);
-    uWs1.send({ type: "sync", syncState: uClient.getSyncStateForHandshake() });
-    uClient.onWelcome(
-      (await uWs1.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    );
+    await handshake(uWs1, uClient);
     await sendAndAck(uWs1, uClient, uClient.insert(0, "hello").opsToSend);
     await sendAndAck(uWs1, uClient, uClient.insert(5, "!").opsToSend);
-    // Disconnect and reconnect with a brand-new replicaId -> undo MUST still work!
     uWs1.close();
     uClient.onDisconnect();
     uClient.insert(6, " offline");
     const uWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${undoNote.id}/ws`);
-    uWs2.send({ type: "sync", syncState: uClient.getSyncStateForHandshake() });
-    const uWelcome2 = (await uWs2.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    const { opsToSend: remappedOffline } = uClient.onWelcome(uWelcome2);
-    await sendAndAck(uWs2, uClient, remappedOffline);
+    const { opsToSend: offlineUndoOps } = await handshake(uWs2, uClient);
+    await sendAndAck(uWs2, uClient, offlineUndoOps);
     assert.equal(uClient.getText(), "hello! offline");
     assert.equal(uClient.canUndo(), true);
-    // Undo offline edit (whose IDs were remapped during onWelcome!)
     await sendAndAck(uWs2, uClient, uClient.undo().opsToSend);
     assert.equal(uClient.getText(), "hello!");
-    // Undo pre-disconnect edit "!"
     await sendAndAck(uWs2, uClient, uClient.undo().opsToSend);
     assert.equal(uClient.getText(), "hello");
-    // Redo "!"
     await sendAndAck(uWs2, uClient, uClient.redo().opsToSend);
     assert.equal(uClient.getText(), "hello!");
     uWs2.close();
 
-    // 9g. Live duplicate tab dropping unsynced draft prevents "hi there there" doubling!
+    // 9g. Live duplicate tab WITHOUT Web Locks keeps offline draft and NEVER doubles text!
+    //     BOTH tabs connect and send the copied offline draft concurrently -> "hi there" (never "hi there there")!
     const cloneNoteRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Clone Draft Note" }),
     });
     const cloneNote = (await cloneNoteRes.json()) as NoteSummary;
-    const origTab = new RoomClient();
+    const origTab = new SyncClient({ roomId: cloneNote.id });
     const origWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
-    origWs.send({ type: "sync", syncState: origTab.getSyncStateForHandshake() });
-    origTab.onWelcome(
-      (await origWs.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    );
+    await handshake(origWs, origTab);
     await sendAndAck(origWs, origTab, origTab.insert(0, "hi").opsToSend);
     origWs.close();
     origTab.onDisconnect();
     origTab.insert(2, " there");
-    // Cloned tab sees original tab's Web Lock held -> loads with `dropUnsynced: true`!
-    const clonedTab = RoomClient.load(origTab.save(), { dropUnsynced: true });
-    assert.equal(clonedTab.getText(), "hi");
+
+    // Cloned tab loads FULL snapshot (keeping unsynced " there" — NO Web Locks!)
+    const clonedTab = SyncClient.load(origTab.save(), { roomId: cloneNote.id });
+    assert.equal(clonedTab.getText(), "hi there");
+
+    // BOTH tabs connect and BOTH send their copy of " there" concurrently before server sees either!
     const origWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
-    origWs2.send({ type: "sync", syncState: origTab.getSyncStateForHandshake() });
-    const origOps = origTab.onWelcome(
-      (await origWs2.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    ).opsToSend;
-    await sendAndAck(origWs2, origTab, origOps);
     const clonedWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
-    clonedWs.send({ type: "sync", syncState: clonedTab.getSyncStateForHandshake() });
-    const clonedOps = clonedTab.onWelcome(
-      (await clonedWs.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    ).opsToSend;
-    assert.equal(clonedOps.length, 0);
+    const origHand = await handshake(origWs2, origTab);
+    const clonedHand = await handshake(clonedWs, clonedTab);
+    assert.equal(origHand.opsToSend.length, 6);
+    assert.equal(clonedHand.opsToSend.length, 6);
+    await sendAndAck(origWs2, origTab, origHand.opsToSend);
+    await sendAndAck(clonedWs, clonedTab, clonedHand.opsToSend);
     assert.equal(origTab.getText(), "hi there");
     assert.equal(clonedTab.getText(), "hi there");
+    const cloneCheck = (await (await api(aliceJar, `/api/notes/${cloneNote.id}`)).json()) as {
+      text: string;
+    };
+    assert.equal(cloneCheck.text, "hi there");
     origWs2.close();
     clonedWs.close();
 
@@ -934,36 +898,23 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       body: JSON.stringify({ title: "Large Paste Note" }),
     });
     const pasteNote = (await pasteNoteRes.json()) as NoteSummary;
-    const pasteClient = new RoomClient();
+    const pasteClient = new SyncClient({ roomId: pasteNote.id });
     const pasteWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${pasteNote.id}/ws`);
-    pasteWs.send({ type: "sync", syncState: pasteClient.getSyncStateForHandshake() });
-    pasteClient.onWelcome(
-      (await pasteWs.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    );
-    const { opsToSend: livePasteOps } = pasteClient.insert(0, "p".repeat(4500));
-    const pasteChunks = chunkOps(livePasteOps);
+    await handshake(pasteWs, pasteClient);
+    const { chunks: pasteChunks } = pasteClient.insert(0, "p".repeat(4500));
     assert.equal(pasteChunks.length, 5);
     for (const chunk of pasteChunks) {
       await sendAndAck(pasteWs, pasteClient, chunk);
     }
     assert.equal(pasteClient.getText().length, 4500);
-    // Now paste another 4,500 chars OFFLINE and reconnect with chunked welcome flush!
+    // Paste another 4,500 chars OFFLINE and reconnect with chunked welcome flush!
     pasteWs.close();
     pasteClient.onDisconnect();
     pasteClient.insert(4500, "q".repeat(4500));
     const pasteWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${pasteNote.id}/ws`);
-    pasteWs2.send({ type: "sync", syncState: pasteClient.getSyncStateForHandshake() });
-    const { opsToSend: offlinePasteOps } = pasteClient.onWelcome(
-      (await pasteWs2.nextWhere((m) => m.type === "welcome")) as Extract<
-        ServerRoomMessage,
-        { type: "welcome" }
-      >,
-    );
-    assert.equal(offlinePasteOps.length, 4500);
-    for (const chunk of chunkOps(offlinePasteOps)) {
+    const { chunks: offlinePasteChunks } = await handshake(pasteWs2, pasteClient);
+    assert.equal(offlinePasteChunks.length, 5);
+    for (const chunk of offlinePasteChunks) {
       await sendAndAck(pasteWs2, pasteClient, chunk);
     }
     const pasteServerRes = await api(aliceJar, `/api/notes/${pasteNote.id}`);
@@ -972,59 +923,60 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(pasteServerData.text.length, 9000);
     pasteWs2.close();
 
-    // 10. Large-document scale (12,000 nodes, zero stack overflow) + deletes allowed at cap!
+    // 10. Large-document scale (12,000 nodes, SQLite batch rows) + deletes allowed at cap
+    //     + rejected recovery text preserved in document order!
     const capRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Cap Note" }),
     });
     const capNote = (await capRes.json()) as NoteSummary;
-    const capClient = new RoomClient();
+    const capClient = new SyncClient({ roomId: capNote.id });
     const capWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${capNote.id}/ws`);
-    capWs.send({ type: "sync", syncState: capClient.getSyncStateForHandshake() });
-    const capWelcome = (await capWs.nextWhere((m) => m.type === "welcome")) as Extract<
-      ServerRoomMessage,
-      { type: "welcome" }
-    >;
-    capClient.onWelcome(capWelcome);
+    await handshake(capWs, capClient);
 
-    // Root sentinel is 1 node -> insert 11,999 chars across 4 batches (well past old 3,000-char cliff!)
+    // Root sentinel is 1 node -> insert 11,999 chars across 4 batches
     for (const chunkLen of [3000, 3000, 3000, 2999]) {
-      const { opsToSend: chunkOps } = capClient.insert(capClient.getDoc().length, "x".repeat(chunkLen));
-      await sendAndAck(capWs, capClient, chunkOps);
+      const { opsToSend: batchOps } = capClient.insert(
+        capClient.getDoc().length,
+        "x".repeat(chunkLen),
+      );
+      for (const c of chunkOps(batchOps, 3000)) {
+        await sendAndAck(capWs, capClient, c);
+      }
     }
-    assert.equal(capClient.getDoc().nodeCount, 12000);
+    assert.equal(capClient.getNodeCount(), 12000);
 
-    // GET /api/notes/:id succeeds at 12,000 nodes (never 500 stack overflow!)
+    // GET /api/notes/:id succeeds at 12,000 nodes
     const capGet = await api(aliceJar, `/api/notes/${capNote.id}`);
     assert.equal(capGet.status, 200);
     const capData = (await capGet.json()) as { text: string };
     assert.equal(capData.text.length, 11999);
 
-    // One more insert MUST be rejected (exceeds 12,000 nodes)
+    // One more insert MUST be rejected (exceeds 12,000 nodes) and recovery text preserved!
     const { opsToSend: overOps } = capClient.insert(0, "y");
     capWs.send({ type: "ops", ops: overOps });
     const capRej = (await capWs.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
       { type: "rejected" }
     >;
-    assert.ok(capRej.reason.includes("12000-node limit"));
-    capClient.onRejected(capRej);
-    capWs.close();
+    assert.equal(capRej.reason, "document size limit (12000 nodes) exceeded");
+    const capRb = capClient.onRejected(capRej);
+    assert.equal(capRb.rejectedText, "y");
+    assert.equal(capClient.getRejectedRecoveryText(), "y");
 
-    // Reconnect and DELETE 10 characters at 12,000 nodes -> MUST SUCCEED!
-    const capWs2 = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${capNote.id}/ws`);
-    capWs2.send({ type: "sync", syncState: capClient.getSyncStateForHandshake() });
-    const capWelcome2 = (await capWs2.nextWhere((m) => m.type === "welcome")) as Extract<
+    // Resync on the SAME open socket and DELETE 10 characters at 12,000 nodes -> MUST SUCCEED!
+    capWs.send(capRb.resyncHello);
+    const capResyncW = (await capWs.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
-    capClient.onWelcome(capWelcome2);
+    assert.equal(capClient.onWelcome(capResyncW).mismatch, null);
     const { opsToSend: delAtCapOps } = capClient.delete(0, 10);
-    await sendAndAck(capWs2, capClient, delAtCapOps);
+    await sendAndAck(capWs, capClient, delAtCapOps);
     assert.equal(capClient.getText().length, 11989);
-    capWs2.close();
+    capWs.close();
 
-    // 11. Durable Object restart persistence (both normal + 12,000-node large note)!
+    // 11. Durable Object restart persistence (SQLite fugue_batches + replica_owners)!
     aliceWs.close();
     bobWs5.close();
     await mf.dispose();
@@ -1033,14 +985,282 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     const afterRestart = await api(aliceJar, `/api/notes/${note.id}`);
     assert.equal(afterRestart.status, 200);
     const persisted = (await afterRestart.json()) as { note: NoteSummary; text: string };
-    assert.equal(persisted.text, "ALICE BOBPX world 🚀");
+    assert.equal(persisted.text, finalMainText);
 
     const largeAfterRestart = await api(aliceJar, `/api/notes/${capNote.id}`);
     assert.equal(largeAfterRestart.status, 200);
     const persistedLarge = (await largeAfterRestart.json()) as { text: string };
     assert.equal(persistedLarge.text.length, 11989);
+
+    // Cross-user replica ownership MUST still block Bob from spoofing Alice's replicaId AFTER DO restart!
+    const bobPostRestartWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
+    const bobPostRestart = new SyncClient({ roomId: note.id });
+    await handshake(bobPostRestartWs, bobPostRestart);
+    bobPostRestartWs.send({
+      type: "ops",
+      ops: [
+        {
+          tag: "insert",
+          id: { replica: aliceClient.getReplicaId(), counter: 9999 },
+          parent: { replica: 0, counter: 0 },
+          side: "right",
+          value: "S",
+        },
+      ],
+    });
+    const postRestartSpoofRej = (await bobPostRestartWs.nextWhere(
+      (m) => m.type === "rejected",
+    )) as Extract<ServerRoomMessage, { type: "rejected" }>;
+    assert.equal(postRestartSpoofRej.reason, "replica ownership mismatch");
+
+    // 12. Multi-chunk viewer rejection recovery (2,500 chars) + live access revocation (1008)!
+    const revNoteRes = await api(aliceJar, "/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Viewer & Revoke Note" }),
+    });
+    const revNote = (await revNoteRes.json()) as NoteSummary;
+    await api(aliceJar, `/api/notes/${revNote.id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ email: "bob@example.com", role: "editor" }),
+    });
+    const bobRevClient = new SyncClient({ roomId: revNote.id });
+    // Bob types 2,500 chars offline (including a delete!) before being downgraded to viewer
+    bobRevClient.insert(0, "a".repeat(1200) + "DELETE_ME" + "b".repeat(1300));
+    bobRevClient.delete(1200, 9); // visible unacked text is 1200 'a' + 1300 'b' (2,500 chars)
+    await api(aliceJar, `/api/notes/${revNote.id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ email: "bob@example.com", role: "viewer" }),
+    });
+    const bobRevWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${revNote.id}/ws`);
+    const { chunks: viewerChunks } = await handshake(bobRevWs, bobRevClient);
+    assert.equal(viewerChunks.length, 3);
+    for (const c of viewerChunks) {
+      bobRevWs.send({ type: "ops", ops: c });
+    }
+    const rej1 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    const rej2 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    const rej3 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    const rb1 = bobRevClient.onRejected(rej1);
+    assert.equal(rb1.ignored, false);
+    assert.equal(rb1.rejectedText, "a".repeat(1200) + "b".repeat(1300));
+    // Subsequent chunk rejections MUST be ignored without clobbering recovery text!
+    assert.equal(bobRevClient.onRejected(rej2).ignored, true);
+    assert.equal(bobRevClient.onRejected(rej3).ignored, true);
+    assert.equal(bobRevClient.getRejectedRecoveryText(), "a".repeat(1200) + "b".repeat(1300));
+    // Resync on same socket succeeds
+    bobRevWs.send(rb1.resyncHello);
+    const revResyncW = (await bobRevWs.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    assert.equal(bobRevClient.onWelcome(revResyncW).mismatch, null);
+    assert.equal(bobRevClient.isConnected(), true);
+    assert.equal(bobRevClient.getText(), "");
+
+    // Now Alice revokes Bob while Bob is live -> Bob receives `{ type: "revoked" }` & reconnect gets 403!
+    const revokeRes = await api(
+      aliceJar,
+      `/api/notes/${revNote.id}/members/${encodeURIComponent("bob@example.com")}`,
+      { method: "DELETE" },
+    );
+    assert.equal(revokeRes.status, 200);
+    const revMsg = (await bobRevWs.nextWhere((m) => m.type === "revoked")) as Extract<
+      ServerRoomMessage,
+      { type: "revoked" }
+    >;
+    assert.ok(revMsg.reason.includes("revoked"));
+    const bobAfterRevokeWs = await mf.dispatchFetch(
+      `http://127.0.0.1:8787/api/notes/${revNote.id}/ws`,
+      { headers: { Upgrade: "websocket", Cookie: bobJar.header() } },
+    );
+    assert.equal(bobAfterRevokeWs.status, 403);
+    bobRevWs.close();
+    bobPostRestartWs.close();
   } finally {
     await mf.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corrupt KV 'doc' never overwrites data", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chorus-legacy-"));
+  try {
+    // 1. Seed a legacy v0.1 single-key KV ("meta" + "doc") note and a corrupt note using the same SQLite DO storage
+    const legacyDoc = new FugueDoc(2);
+    legacyDoc.insert(0, "Legacy 🚀 note!");
+    legacyDoc.delete(6, 1); // delete space before 🚀
+    legacyDoc.insert(6, " "); // re-insert space
+    const legacySavedDoc = legacyDoc.save();
+    assert.equal(legacyDoc.toString(), "Legacy 🚀 note!");
+
+    const seederScript = `
+      import { DurableObject } from "cloudflare:workers";
+      export class NoteRoom extends DurableObject {
+        async fetch(request) {
+          const body = await request.json();
+          await this.ctx.storage.put({ meta: body.meta, doc: body.doc });
+          return new Response("ok");
+        }
+      }
+      export class UserIndex extends DurableObject {
+        async fetch() { return new Response("ok"); }
+      }
+      export default {
+        async fetch(request, env) {
+          const url = new URL(request.url);
+          const id = url.searchParams.get("id");
+          const stub = env.NOTE_ROOMS.get(env.NOTE_ROOMS.idFromName(id));
+          return stub.fetch(request);
+        }
+      };
+    `;
+
+    const seederMf = new Miniflare({
+      ...convertV4MiniflareOptions({
+        name: "chorus-legacy-test",
+        modules: true,
+        script: seederScript,
+        compatibilityDate: "2026-11-30",
+        durableObjects: {
+          NOTE_ROOMS: { className: "NoteRoom", useSQLite: true },
+          USER_INDEX: { className: "UserIndex", useSQLite: true },
+        },
+        durableObjectsPersist: dir,
+      }),
+      resourcePersistencePath: dir,
+    });
+
+    const seedGood = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=nlegacy1", {
+      method: "POST",
+      body: JSON.stringify({
+        meta: {
+          id: "nlegacy1",
+          title: "Legacy Note",
+          members: { "alice@example.com": "owner" },
+          nextReplicaId: 5,
+          updatedAt: Date.now(),
+          deleted: false,
+        },
+        doc: legacySavedDoc,
+      }),
+    });
+    assert.equal(seedGood.status, 200);
+
+    const seedCorrupt = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=ncorrupt1", {
+      method: "POST",
+      body: JSON.stringify({
+        meta: {
+          id: "ncorrupt1",
+          title: "Corrupt Note",
+          members: { "alice@example.com": "owner" },
+          nextReplicaId: 2,
+          updatedAt: Date.now(),
+          deleted: false,
+        },
+        doc: "{not valid json!!!",
+      }),
+    });
+    assert.equal(seedCorrupt.status, 200);
+    await seederMf.dispose();
+
+    // 2. Boot the REAL upgraded production worker against the exact same DO persistence directory!
+    const makeProd = () =>
+      new Miniflare({
+        ...convertV4MiniflareOptions({
+          name: "chorus-legacy-test",
+          modules: true,
+          scriptPath: "dist/worker/index.js",
+          compatibilityDate: "2026-11-30",
+          bindings: {
+            DEV_AUTH: "local",
+            AUTH_SECRET: "chorus-test-secret-at-least-16-chars",
+          },
+          durableObjects: {
+            NOTE_ROOMS: { className: "NoteRoom", useSQLite: true },
+            USER_INDEX: { className: "UserIndex", useSQLite: true },
+          },
+          durableObjectsPersist: dir,
+        }),
+        resourcePersistencePath: dir,
+      });
+
+    let mf = makeProd();
+    const jar = new CookieJar();
+    const api = async (path: string, init: { method?: string; body?: string } = {}) => {
+      const headers: Record<string, string> = {};
+      if (jar.header()) headers["Cookie"] = jar.header();
+      if (init.body) headers["Content-Type"] = "application/json";
+      const res = await mf.dispatchFetch(`http://127.0.0.1:8787${path}`, { ...init, headers });
+      jar.absorb(res);
+      return res;
+    };
+
+    const startRes = await api("/api/auth/start", {
+      method: "POST",
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+    const { devCode } = (await startRes.json()) as { devCode: string };
+    assert.equal(
+      (await api("/api/auth/verify", { method: "POST", body: JSON.stringify({ code: devCode }) }))
+        .status,
+      200,
+    );
+
+    // Good legacy note loads seamlessly with exact text & emoji!
+    const goodRes = await api("/api/notes/nlegacy1");
+    assert.equal(goodRes.status, 200);
+    const goodData = (await goodRes.json()) as { text: string };
+    assert.equal(goodData.text, "Legacy 🚀 note!");
+
+    // Edit migrated note over WS using SyncClient
+    const wsRes = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/nlegacy1/ws", {
+      headers: { Upgrade: "websocket", Cookie: jar.header() },
+    });
+    assert.equal(wsRes.status, 101);
+    const ws = new WsInbox<ServerRoomMessage>(wsRes.webSocket!);
+    const client = new SyncClient({ roomId: "nlegacy1" });
+    ws.send(client.createHelloMessage());
+    const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    assert.equal(client.onWelcome(welcome).mismatch, null);
+    assert.equal(client.getText(), "Legacy 🚀 note!");
+    const { opsToSend } = client.insert(client.getDoc().length, " + v0.2");
+    ws.send({ type: "ops", ops: opsToSend });
+    await ws.nextWhere((m) => m.type === "ack");
+    ws.close();
+
+    // Corrupt note MUST return 500 (never silently replaced with an empty doc!)
+    const corruptRes1 = await api("/api/notes/ncorrupt1");
+    assert.equal(corruptRes1.status, 500);
+    const corruptWs = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/ncorrupt1/ws", {
+      headers: { Upgrade: "websocket", Cookie: jar.header() },
+    });
+    assert.equal(corruptWs.status, 500);
+
+    // Restart prod worker again -> migrated note persists in SQLite fugue_batches & corrupt stays 500!
+    await mf.dispose();
+    mf = makeProd();
+
+    const goodAfterRestart = await api("/api/notes/nlegacy1");
+    assert.equal(goodAfterRestart.status, 200);
+    assert.equal(((await goodAfterRestart.json()) as { text: string }).text, "Legacy 🚀 note! + v0.2");
+
+    const corruptAfterRestart = await api("/api/notes/ncorrupt1");
+    assert.equal(corruptAfterRestart.status, 500);
+
+    await mf.dispose();
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,19 +1,30 @@
 // Chorus — Quint Multi-User & Multi-Tab Durable Object + Fugue CRDT Protocol
 //
-// Models 3 client sessions against one `NoteRoom` SQLite Durable Object:
+// Models 3 `SyncClient` sessions against one `NoteRoom` SQLite Durable Object
+// backed by `fugue-lemmascript` `SyncRoom`:
 //   - `alice` (owner)
 //   - `bob1`  (collaborator tab 1)
-//   - `bob2`  (collaborator tab 2 — starts unassigned for "edit before welcome"
-//              and can also duplicate `bob1`'s sessionStorage snapshot!)
+//   - `bob2`  (collaborator tab 2 — starts disconnected for "edit before welcome"
+//              and can also clone `bob1`'s `sessionStorage` snapshot WITH unsynced
+//              drafts, without Web Locks!)
+//
+// With immutable 52-bit CSPRNG client replica IDs (no server assignment, no op
+// remapping, no Web Locks):
+//   - Each client instance mints a unique immutable `replicaId` on creation/load.
+//   - Cloned tabs inherit `bob1`'s ops with their original `(replica, counter)` IDs
+//     and mint a fresh `replicaId` for any future edits, so `ApplyOpIdempotent`
+//     deduplicates copied unsynced ops without dropping drafts or doubling text.
+//   - On viewer write rejection, `SyncClient.onRejected` rolls back to `serverOps`
+//     while preserving its monotonic counter floor and resyncs via a fresh `hello`
+//     on the same open socket.
 //
 // Non-vacuous safety invariants (`RoomSafety`):
 //   1. `NoUnauthorizedCommitInv` — `unauthorizedServerOps == Set()` (records any
 //      op committed to `serverOps` by a session whose current role cannot write).
 //   2. `PairwiseCompatibleInv`   — across ALL ops ever issued with a `(replica, counter)`
-//      ID (`allIssuedOps`), the same `(replica, counter)` NEVER maps to two different ops
-//      (directly verifying Fugue's `PairwiseCompatible` convergence assumption!).
+//      ID (`allIssuedOps`), the same `(replica, counter)` NEVER maps to two different ops.
 //   3. `ConnectedSyncedInv`      — every connected session's `peerOps` equals `serverOps`.
-//   4. `UniqueActiveReplicasInv` — no two connected sessions share a `replicaId`.
+//   4. `UniqueClientReplicasInv` — no two client instances ever share a `replicaId`.
 //   5. `RevokedNotConnectedInv`  — when Bob is revoked, neither `bob1` nor `bob2`
 //      remains connected.
 
@@ -29,16 +40,18 @@ module room_protocol {
   // Authoritative NoteRoom DO state
   var serverOps: Set[str]
   var bobRole: str // "editor" | "viewer" | "none"
-  var nextReplicaId: int
 
-  // Per-session RoomClient state (observed directly from RoomClient in MBT)
+  // Monotonic allocator modeling fresh 52-bit CSPRNG replica IDs per SyncClient instance
+  var nextClientReplica: int
+
+  // Per-session SyncClient state (observed directly from SyncClient in MBT)
   var connected: str -> bool
-  var replicaId: str -> int      // 0 = unassigned (pre-welcome / cloned / post-rollback)
-  var nextCounter: str -> int    // monotonic per-replica local counter
+  var replicaId: str -> int
+  var nextCounter: str -> int    // monotonic per-replica local counter (preserved across rollbacks!)
   var peerOps: str -> Set[str]
   var committedOps: str -> Set[str]
 
-  // History of all ops ever stamped with a server-assigned `(replica, counter)` ID
+  // History of all ops ever minted with a `(replica, counter)` ID
   var allIssuedOps: Set[IssuedOp]
 
   // Non-vacuous authorization tracking: records any op committed to serverOps
@@ -77,13 +90,11 @@ module room_protocol {
       connected.get(s) implies (peerOps.get(s) == serverOps and committedOps.get(s) == serverOps)
     )
 
-  val UniqueActiveReplicasInv =
+  val UniqueClientReplicasInv =
     SESSIONS.forall(s1 =>
       SESSIONS.forall(s2 =>
-        (connected.get(s1) and connected.get(s2)) implies (
-          replicaId.get(s1) >= 2 and
-          ((s1 != s2) implies replicaId.get(s1) != replicaId.get(s2))
-        )
+        replicaId.get(s1) >= 2 and
+        ((s1 != s2) implies replicaId.get(s1) != replicaId.get(s2))
       )
     )
 
@@ -97,7 +108,7 @@ module room_protocol {
     NoUnauthorizedCommitInv and
     PairwiseCompatibleInv and
     ConnectedSyncedInv and
-    UniqueActiveReplicasInv and
+    UniqueClientReplicasInv and
     ValidRolesInv and
     RevokedNotConnectedInv
 
@@ -116,10 +127,10 @@ module room_protocol {
   action init = all {
     serverOps' = Set(),
     bobRole' = "editor",
-    nextReplicaId' = 4,
-    // alice (rep 2) & bob1 (rep 3) connected; bob2 starts unassigned (pre-welcome!)
+    nextClientReplica' = 5,
+    // alice (rep 2) & bob1 (rep 3) connected; bob2 (rep 4) starts offline (pre-welcome!)
     connected' = Map("alice" -> true, "bob1" -> true, "bob2" -> false),
-    replicaId' = Map("alice" -> 2, "bob1" -> 3, "bob2" -> 0),
+    replicaId' = Map("alice" -> 2, "bob1" -> 3, "bob2" -> 4),
     nextCounter' = Map("alice" -> 1, "bob1" -> 1, "bob2" -> 1),
     peerOps' = Map("alice" -> Set(), "bob1" -> Set(), "bob2" -> Set()),
     committedOps' = Map("alice" -> Set(), "bob1" -> Set(), "bob2" -> Set()),
@@ -136,13 +147,13 @@ module room_protocol {
 
   // ── Actions ──────────────────────────────────────────────────────────────
 
-  // 1. Clean WebSocket disconnect (client goes offline; local RoomClient stays intact)
+  // 1. Clean WebSocket disconnect (client goes offline; local SyncClient stays intact)
   action disconnect(s: str): bool = all {
     connected.get(s),
     connected' = connected.set(s, false),
     serverOps' = serverOps,
     bobRole' = bobRole,
-    nextReplicaId' = nextReplicaId,
+    nextClientReplica' = nextClientReplica,
     replicaId' = replicaId,
     nextCounter' = nextCounter,
     peerOps' = peerOps,
@@ -159,8 +170,8 @@ module room_protocol {
   }
 
   // 2. Silent connection loss ("server unaware"): client edits while believing it is
-  //    still connected, stamping `(replicaId, nextCounter)`, but the socket drops
-  //    before delivery so `serverOps` does NOT receive `op`!
+  //    still connected, stamping its immutable `(replicaId, nextCounter)`, but the socket
+  //    drops before delivery so `serverOps` does NOT receive `op`.
   action dropConnectionSilently(s: str, op: str): bool = all {
     connected.get(s),
     canSessionWrite(s, bobRole),
@@ -169,6 +180,7 @@ module room_protocol {
       (s == "bob2" and op.in(BOB2_OPS)),
     not(op.in(peerOps.get(s))),
     not(op.in(serverOps)),
+    not(allIssuedOps.exists(io => io.op == op)),
     val issued = { replica: replicaId.get(s), counter: nextCounter.get(s), op: op }
     all {
       connected' = connected.set(s, false),
@@ -178,7 +190,7 @@ module room_protocol {
       committedOps' = committedOps,
       serverOps' = serverOps,
       bobRole' = bobRole,
-      nextReplicaId' = nextReplicaId,
+      nextClientReplica' = nextClientReplica,
       replicaId' = replicaId,
       unauthorizedServerOps' = unauthorizedServerOps,
       editBeforeWelcomeCount' = editBeforeWelcomeCount,
@@ -191,58 +203,52 @@ module room_protocol {
     },
   }
 
-  // 3. Duplicate tab while `bob1` is open: `bob2` loads `bob1`'s sessionStorage snapshot,
-  //    detects via Web Locks that `bob1` still owns its unsynced draft, and drops `unsyncedOps`
-  //    (keeping only `committedOps` and starting with `replicaId = 0`, preventing text doubling!).
+  // 3. Duplicate tab WITHOUT Web Locks: `bob2` loads `bob1`'s full `SyncClient.save()`
+  //    snapshot (keeping BOTH committed AND unsynced ops with their immutable IDs!)
+  //    and mints a brand-new `replicaId` for any future edits of its own.
   action duplicateBobTab: bool = all {
     not(connected.get("bob2")),
     bobRole != "none",
-    replicaId' = replicaId.set("bob2", 0),
-    nextCounter' = nextCounter.set("bob2", 1),
-    peerOps' = peerOps.set("bob2", committedOps.get("bob1")),
-    committedOps' = committedOps.set("bob2", committedOps.get("bob1")),
-    connected' = connected,
-    serverOps' = serverOps,
-    bobRole' = bobRole,
-    nextReplicaId' = nextReplicaId,
-    allIssuedOps' = allIssuedOps,
-    unauthorizedServerOps' = unauthorizedServerOps,
-    editBeforeWelcomeCount' = editBeforeWelcomeCount,
-    duplicateTabMergeCount' = duplicateTabMergeCount,
-    silentDropRecoverCount' = silentDropRecoverCount,
-    offlineMergeCount' = offlineMergeCount,
-    viewerRejectCount' = viewerRejectCount,
-    revokeCount' = revokeCount,
-    convergedCount' = convergedCount,
+    val freshRep = nextClientReplica
+    all {
+      nextClientReplica' = nextClientReplica + 1,
+      replicaId' = replicaId.set("bob2", freshRep),
+      nextCounter' = nextCounter.set("bob2", 1),
+      peerOps' = peerOps.set("bob2", peerOps.get("bob1")),
+      committedOps' = committedOps.set("bob2", committedOps.get("bob1")),
+      connected' = connected,
+      serverOps' = serverOps,
+      bobRole' = bobRole,
+      allIssuedOps' = allIssuedOps,
+      unauthorizedServerOps' = unauthorizedServerOps,
+      editBeforeWelcomeCount' = editBeforeWelcomeCount,
+      duplicateTabMergeCount' = duplicateTabMergeCount,
+      silentDropRecoverCount' = silentDropRecoverCount,
+      offlineMergeCount' = offlineMergeCount,
+      viewerRejectCount' = viewerRejectCount,
+      revokeCount' = revokeCount,
+      convergedCount' = convergedCount,
+    },
   }
 
-  // 4. Reconnect (or first connect): NoteRoom ALWAYS allocates a strictly fresh
-  //    monotonic `replicaId = nextReplicaId++`. Client remaps all unacknowledged
-  //    local ops onto the fresh `replicaId` and syncs with the server.
+  // 4. Reconnect (or first connect): `hello(syncState)` <-> `welcome(delta, serverSyncState)`
+  //    followed by `doc.exportDelta(serverSyncState)` = `myOps \ serverOps`.
+  //    No replica reassignment, no op remapping; on viewer rejection, client rolls back
+  //    (preserving `nextCounter`) and resyncs via `resyncHello` on the same open socket.
   action reconnectAndSync(s: str): bool = all {
     not(connected.get(s)),
     canSessionConnect(s, bobRole),
-    val prevRep = replicaId.get(s)
-    val assigned = nextReplicaId
-    val nextNextRep = nextReplicaId + 1
     val myOps = peerOps.get(s)
-    val unsent = myOps.exclude(committedOps.get(s))
+    val unsent = myOps.exclude(serverOps)
     val canWrite = canSessionWrite(s, bobRole)
-    val remapped = unsent.fold(
-      { nextC: 1, ops: Set() },
-      (acc, o) => {
-        nextC: acc.nextC + 1,
-        ops: acc.ops.union(Set({ replica: assigned, counter: acc.nextC, op: o })),
-      }
-    )
 
     if (unsent.size() == 0) {
       val nextPeers = peerOps.set(s, serverOps)
       all {
         connected' = connected.set(s, true),
-        replicaId' = replicaId.set(s, assigned),
-        nextCounter' = nextCounter.set(s, 1),
-        nextReplicaId' = nextNextRep,
+        replicaId' = replicaId,
+        nextCounter' = nextCounter,
+        nextClientReplica' = nextClientReplica,
         serverOps' = serverOps,
         peerOps' = nextPeers,
         committedOps' = committedOps.set(s, serverOps),
@@ -260,9 +266,9 @@ module room_protocol {
     } else if (canWrite) {
       val nextServer = serverOps.union(unsent)
       val hadConcurrent = serverOps.exclude(myOps).size() > 0
-      val wasPreWelcome = prevRep == 0
-      val wasClonedWithCommitted = prevRep == 0 and committedOps.get(s).size() > 0
-      val hadInFlight = prevRep >= 2 and unsent.exists(o => allIssuedOps.exists(io => io.replica == prevRep and io.op == o))
+      val wasPreWelcome = s == "bob2" and committedOps.get(s).size() == 0
+      val wasClonedTab = s == "bob2" and replicaId.get("bob2") >= 5
+      val hadInFlight = unsent.exists(o => allIssuedOps.exists(io => io.replica == replicaId.get(s) and io.op == o))
       val nextPeers = SESSIONS.mapBy(p =>
         if (p == s) nextServer
         else if (connected.get(p)) peerOps.get(p).union(unsent)
@@ -276,13 +282,13 @@ module room_protocol {
       val newlyCommitted = nextServer.exclude(serverOps)
       all {
         connected' = connected.set(s, true),
-        replicaId' = replicaId.set(s, assigned),
-        nextCounter' = nextCounter.set(s, remapped.nextC),
-        nextReplicaId' = nextNextRep,
+        replicaId' = replicaId,
+        nextCounter' = nextCounter,
+        nextClientReplica' = nextClientReplica,
         serverOps' = nextServer,
         peerOps' = nextPeers,
         committedOps' = nextCommitted,
-        allIssuedOps' = allIssuedOps.union(remapped.ops),
+        allIssuedOps' = allIssuedOps,
         bobRole' = bobRole,
         unauthorizedServerOps' =
           if (not(canSessionWrite(s, bobRole)))
@@ -290,7 +296,7 @@ module room_protocol {
           else
             unauthorizedServerOps,
         editBeforeWelcomeCount' = editBeforeWelcomeCount + (if (wasPreWelcome) 1 else 0),
-        duplicateTabMergeCount' = duplicateTabMergeCount + (if (wasClonedWithCommitted) 1 else 0),
+        duplicateTabMergeCount' = duplicateTabMergeCount + (if (wasClonedTab) 1 else 0),
         silentDropRecoverCount' = silentDropRecoverCount + (if (hadInFlight) 1 else 0),
         offlineMergeCount' = offlineMergeCount + (if (hadConcurrent) 1 else 0),
         viewerRejectCount' = viewerRejectCount,
@@ -298,19 +304,20 @@ module room_protocol {
         convergedCount' = convergedCount + (if (nextServer.size() >= 2 and SESSIONS.forall(p => nextPeers.get(p) == nextServer)) 1 else 0),
       }
     } else {
-      // Viewer attempted to flush unsynced ops -> NoteRoom rejects, client rolls back
-      // to `serverOps`, clears `replicaId = 0`, and disconnects to reconnect fresh!
+      // Viewer attempted to flush unsynced ops -> SyncRoom rejects; SyncClient.onRejected
+      // rolls back to `serverOps` while preserving `nextCounter` and completes `resyncHello`
+      // on the same open socket so the viewer stays cleanly connected & synced!
       val nextServer = serverOps
       val newlyCommitted = nextServer.exclude(serverOps)
       all {
-        connected' = connected.set(s, false),
-        replicaId' = replicaId.set(s, 0),
-        nextCounter' = nextCounter.set(s, 1),
-        nextReplicaId' = nextNextRep,
+        connected' = connected.set(s, true),
+        replicaId' = replicaId,
+        nextCounter' = nextCounter,
+        nextClientReplica' = nextClientReplica,
         serverOps' = nextServer,
         peerOps' = peerOps.set(s, nextServer),
         committedOps' = committedOps.set(s, nextServer),
-        allIssuedOps' = allIssuedOps.union(remapped.ops),
+        allIssuedOps' = allIssuedOps,
         bobRole' = bobRole,
         unauthorizedServerOps' =
           if (not(canSessionWrite(s, bobRole)))
@@ -329,18 +336,19 @@ module room_protocol {
   }
 
   // 5. Local edit (connected editor streams live & receives ack; offline or
-  //    pre-welcome session buffers locally until reconnect!)
+  //    pre-welcome session mints an immutable `(replicaId, nextCounter)` locally!)
   action edit(s: str, op: str): bool = all {
     (s == "alice" and op.in(ALICE_OPS)) or
       (s == "bob1" and op.in(BOB1_OPS)) or
       (s == "bob2" and op.in(BOB2_OPS)),
     not(op.in(peerOps.get(s))),
     not(op.in(serverOps)),
+    not(allIssuedOps.exists(io => io.op == op)),
     // Connected viewers have read-only editor; offline/pre-welcome sessions can edit locally
     (not(connected.get(s)) and canSessionConnect(s, bobRole)) or
       (connected.get(s) and canSessionWrite(s, bobRole)),
+    val issued = { replica: replicaId.get(s), counter: nextCounter.get(s), op: op }
     if (connected.get(s)) {
-      val issued = { replica: replicaId.get(s), counter: nextCounter.get(s), op: op }
       val nextServer = serverOps.union(Set(op))
       val nextPeers = SESSIONS.mapBy(p =>
         if (p == s or connected.get(p)) peerOps.get(p).union(Set(op))
@@ -358,7 +366,7 @@ module room_protocol {
         allIssuedOps' = allIssuedOps.union(Set(issued)),
         connected' = connected,
         replicaId' = replicaId,
-        nextReplicaId' = nextReplicaId,
+        nextClientReplica' = nextClientReplica,
         bobRole' = bobRole,
         unauthorizedServerOps' =
           if (not(canSessionWrite(s, bobRole)))
@@ -377,11 +385,11 @@ module room_protocol {
       serverOps' = serverOps,
       peerOps' = peerOps.set(s, peerOps.get(s).union(Set(op))),
       committedOps' = committedOps,
-      nextCounter' = nextCounter,
-      allIssuedOps' = allIssuedOps,
+      nextCounter' = nextCounter.set(s, nextCounter.get(s) + 1),
+      allIssuedOps' = allIssuedOps.union(Set(issued)),
       connected' = connected,
       replicaId' = replicaId,
-      nextReplicaId' = nextReplicaId,
+      nextClientReplica' = nextClientReplica,
       bobRole' = bobRole,
       unauthorizedServerOps' = unauthorizedServerOps,
       editBeforeWelcomeCount' = editBeforeWelcomeCount,
@@ -403,7 +411,7 @@ module room_protocol {
     connected' = connected,
     replicaId' = replicaId,
     nextCounter' = nextCounter,
-    nextReplicaId' = nextReplicaId,
+    nextClientReplica' = nextClientReplica,
     peerOps' = peerOps,
     committedOps' = committedOps,
     allIssuedOps' = allIssuedOps,
@@ -417,22 +425,15 @@ module room_protocol {
     convergedCount' = convergedCount,
   }
 
-  // 7. Alice (owner) revokes Bob: disconnects ONLY currently connected Bob tabs
-  //    (offline tabs keep their local state until reconnect!).
+  // 7. Alice (owner) revokes Bob: disconnects & clears ONLY currently connected Bob tabs
+  //    (preserving each tab's `replicaId` and monotonic `nextCounter` floor; offline tabs
+  //    keep their local state until they attempt to reconnect).
   action revokeBob: bool = all {
     bobRole != "none",
     bobRole' = "none",
     connected' = connected.set("bob1", false).set("bob2", false),
-    replicaId' = Map(
-      "alice" -> replicaId.get("alice"),
-      "bob1" -> (if (connected.get("bob1")) 0 else replicaId.get("bob1")),
-      "bob2" -> (if (connected.get("bob2")) 0 else replicaId.get("bob2")),
-    ),
-    nextCounter' = Map(
-      "alice" -> nextCounter.get("alice"),
-      "bob1" -> (if (connected.get("bob1")) 1 else nextCounter.get("bob1")),
-      "bob2" -> (if (connected.get("bob2")) 1 else nextCounter.get("bob2")),
-    ),
+    replicaId' = replicaId,
+    nextCounter' = nextCounter,
     peerOps' = Map(
       "alice" -> peerOps.get("alice"),
       "bob1" -> (if (connected.get("bob1")) Set() else peerOps.get("bob1")),
@@ -444,7 +445,7 @@ module room_protocol {
       "bob2" -> (if (connected.get("bob2")) Set() else committedOps.get("bob2")),
     ),
     serverOps' = serverOps,
-    nextReplicaId' = nextReplicaId,
+    nextClientReplica' = nextClientReplica,
     allIssuedOps' = allIssuedOps,
     unauthorizedServerOps' = unauthorizedServerOps,
     editBeforeWelcomeCount' = editBeforeWelcomeCount,
@@ -502,7 +503,7 @@ module room_protocol {
   run editBeforeWelcomeConvergesTest = {
     init
       .then(edit("alice", "a1"))
-      // bob2 edits BEFORE ever receiving `welcome` (replicaId == 0)
+      // bob2 edits BEFORE ever receiving `welcome` (keeps immutable replica 4!)
       .then(edit("bob2", "c1"))
       .then(reconnectAndSync("bob2"))
       .expect(
@@ -516,19 +517,22 @@ module room_protocol {
       )
   }
 
-  run duplicateTabNeverReusesReplicaTest = {
+  run duplicateTabKeepsDraftAndDeduplicatesTest = {
     init
       .then(edit("alice", "a1"))
-      // bob2 duplicates bob1's sessionStorage -> replicaId is ALWAYS 0 (never 3!)
-      .then(duplicateBobTab)
-      .expect(replicaId.get("bob2") == 0)
-      // Even if bob1 closes BEFORE bob2 connects, bob2 STILL gets fresh replica 4!
       .then(disconnect("bob1"))
+      .then(edit("bob1", "b1"))
+      // bob2 clones bob1 WITH unsynced "b1" (no Web Locks!) and mints fresh replica 5
+      .then(duplicateBobTab)
+      .expect(replicaId.get("bob2") == 5 and peerOps.get("bob2") == Set("a1", "b1"))
       .then(edit("bob2", "c1"))
       .then(reconnectAndSync("bob2"))
+      .then(reconnectAndSync("bob1"))
       .expect(
-        replicaId.get("bob2") == 4 and
-        serverOps == Set("a1", "c1") and
+        serverOps == Set("a1", "b1", "c1") and
+        peerOps.get("alice") == Set("a1", "b1", "c1") and
+        peerOps.get("bob1") == Set("a1", "b1", "c1") and
+        peerOps.get("bob2") == Set("a1", "b1", "c1") and
         duplicateTabMergeCount == 1 and
         PairwiseCompatibleInv
       )
@@ -546,7 +550,7 @@ module room_protocol {
       .then(reconnectAndSync("bob1"))
       .expect(
         connected.get("bob1") and
-        replicaId.get("bob1") == 4 and
+        replicaId.get("bob1") == 3 and
         serverOps == Set("a1", "b1") and
         peerOps.get("alice") == Set("a1", "b1") and
         silentDropRecoverCount == 1 and
@@ -554,7 +558,7 @@ module room_protocol {
       )
   }
 
-  run offlineDowngradeRollbackDisconnectsTest = {
+  run offlineDowngradeRollbackResyncsTest = {
     init
       .then(edit("alice", "a1"))
       .then(disconnect("bob1"))
@@ -562,8 +566,9 @@ module room_protocol {
       .then(setBobRole("viewer"))
       .then(reconnectAndSync("bob1"))
       .expect(
-        not(connected.get("bob1")) and
-        replicaId.get("bob1") == 0 and
+        connected.get("bob1") and
+        replicaId.get("bob1") == 3 and
+        nextCounter.get("bob1") == 2 and
         serverOps == Set("a1") and
         peerOps.get("bob1") == Set("a1") and
         unauthorizedServerOps == Set() and

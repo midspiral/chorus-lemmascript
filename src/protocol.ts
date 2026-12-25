@@ -1,4 +1,31 @@
-import type { CursorAnchor, FugueOp, SyncState } from "fugue-lemmascript";
+import {
+  chunkOps,
+  fugueOpKey,
+  parseClientMessage,
+  parseCursorAnchor,
+  parseServerMessage,
+  type CursorAnchor,
+  type FugueOp,
+  type SyncClientMessage,
+  type SyncServerMessage,
+  type SyncState,
+} from "fugue-lemmascript";
+
+export {
+  chunkOps,
+  fugueOpKey,
+  parseClientMessage,
+  parseCursorAnchor,
+  parseServerMessage,
+  type CursorAnchor,
+  type FugueOp,
+  type SyncClientMessage,
+  type SyncServerMessage,
+  type SyncState,
+};
+
+export const MAX_DOC_NODES = 12_000;
+export const MAX_OPS_PER_MSG = 4_000;
 
 export type Role = "owner" | "editor" | "viewer";
 
@@ -17,50 +44,22 @@ export interface NoteSummary {
 
 export interface PresencePeer {
   email: string;
-  replicaId: number;
+  sessionId: string;
   color: string;
   anchor?: CursorAnchor;
 }
 
 export type ClientRoomMessage =
-  | { type: "sync"; syncState: SyncState }
-  | { type: "ops"; ops: FugueOp[] }
+  | SyncClientMessage
   | { type: "cursor"; anchor: CursorAnchor };
 
 export type ServerRoomMessage =
-  | {
-      type: "welcome";
-      replicaId: number;
-      note: NoteSummary;
-      serverSyncState: SyncState;
-      delta: FugueOp[];
-      peers: PresencePeer[];
-    }
-  | {
-      type: "ops";
-      ops: FugueOp[];
-      fromEmail: string;
-      fromReplicaId: number;
-    }
-  | {
-      type: "ack";
-      keys: string[];
-    }
+  | SyncServerMessage
   | { type: "meta"; note: NoteSummary }
   | { type: "presence"; peers: PresencePeer[] }
-  | {
-      type: "rejected";
-      reason: string;
-      myRole: Role | null;
-      fullOps: FugueOp[];
-    }
-  | { type: "deleted"; noteId: string };
-
-export function fugueOpKey(op: FugueOp): string {
-  return op.tag === "insert"
-    ? `I:${op.id.replica}:${op.id.counter}`
-    : `D:${op.target.replica}:${op.target.counter}`;
-}
+  | { type: "revoked"; reason: string }
+  | { type: "deleted"; noteId: string }
+  | { type: "error"; message: string };
 
 export type IndexServerMessage = {
   type: "notes";

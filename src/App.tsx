@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { CursorAnchor, FugueOp } from "fugue-lemmascript";
+import {
+  parseServerMessage,
+  SyncClient,
+  type CursorAnchor,
+  type FugueOp,
+  type SyncRejectedMessage,
+  type SyncWelcomeMessage,
+} from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
   isValidEmail,
+  MAX_DOC_NODES,
   type ClientRoomMessage,
   type IndexServerMessage,
   type NoteSummary,
   type PresencePeer,
   type Role,
-  type ServerRoomMessage,
 } from "./protocol";
-import { chunkOps, RoomClient } from "./roomClient";
 
 const THEME_KEY = "chorus_theme_cf";
 const MOBILE_MEDIA = "(max-width: 780px)";
@@ -261,35 +267,41 @@ export function App() {
   const [inviteRole, setInviteRole] = useState<Role>("editor");
   const [shareMsg, setShareMsg] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
-  const [rejectedDraft, setRejectedDraft] = useState<{ text: string; copied: boolean } | null>(
-    null,
-  );
-  const [readyNoteId, setReadyNoteId] = useState<string | null>(null);
+  const [rejectedDraftText, setRejectedDraftText] = useState("");
+  const [rejectedDraftCopied, setRejectedDraftCopied] = useState(false);
+  const [storageWarning, setStorageWarning] = useState(false);
 
   // Active FugueDoc state
   const [docText, setDocText] = useState("");
   const [docNodeCount, setDocNodeCount] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
+  const [composingText, setComposingText] = useState<string | null>(null);
 
-  const clientRef = useRef<RoomClient | null>(null);
+  const clientRef = useRef<SyncClient | null>(null);
   const roomWsRef = useRef<WebSocket | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null);
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
+  const storageWarningDismissedRef = useRef(false);
+  const composingRef = useRef(false);
+  const deferredRemoteRef = useRef<Array<() => void>>([]);
 
   const storageKey = useCallback(
-    (noteId: string) => `chorus_room_v2_${noteId}_${email ?? ""}`,
+    (noteId: string) => `chorus_sync_v5_${noteId}_${email ?? ""}`,
     [email],
   );
 
   const persistLocalClient = useCallback(
-    (noteId: string, rc: RoomClient) => {
+    (noteId: string, rc: SyncClient) => {
       try {
         sessionStorage.setItem(storageKey(noteId), rc.save());
+        setStorageWarning(false);
       } catch {
-        // ignore quota errors
+        if (!storageWarningDismissedRef.current) {
+          setStorageWarning(true);
+        }
       }
     },
     [storageKey],
@@ -298,22 +310,20 @@ export function App() {
   const syncUiFromClient = useCallback(() => {
     const rc = clientRef.current;
     setDocText(rc ? rc.getText() : "");
-    setDocNodeCount(rc ? rc.getDoc().nodeCount : 0);
+    setDocNodeCount(rc ? rc.getNodeCount() : 0);
     setCanUndo(rc ? rc.canUndo() : false);
     setCanRedo(rc ? rc.canRedo() : false);
+    setRejectedDraftText(rc ? rc.getRejectedRecoveryText() : "");
   }, []);
 
   /**
-   * Apply a remote RoomClient update while preserving the user's textarea caret via
+   * Apply a remote SyncClient update while preserving the user's textarea caret via
    * `fugue-lemmascript`'s verified `createAnchor` / `resolveAnchor` bijection.
    * Restores synchronously in `useLayoutEffect([docText])` only when visible text
    * actually changed, avoiding `requestAnimationFrame` races and stale anchors.
    */
   const runWithAnchoredCaret = useCallback(
-    (
-      noteId: string,
-      mutate: (rc: RoomClient) => ((a: CursorAnchor) => CursorAnchor) | void,
-    ) => {
+    (noteId: string, mutate: (rc: SyncClient) => void) => {
       const rc = clientRef.current;
       if (!rc) return;
       const prevText = rc.getText();
@@ -326,12 +336,12 @@ export function App() {
         ? rc.createAnchor(rc.utf16ToOffset(el.selectionEnd), "right")
         : null;
 
-      const remap = mutate(rc);
+      mutate(rc);
       const nextText = rc.getText();
       if (focused && startAnchor && endAnchor && nextText !== prevText) {
         pendingSelectionRef.current = {
-          start: remap ? remap(startAnchor) : startAnchor,
-          end: remap ? remap(endAnchor) : endAnchor,
+          start: startAnchor,
+          end: endAnchor,
         };
       } else {
         pendingSelectionRef.current = null;
@@ -427,88 +437,43 @@ export function App() {
     };
   }, [email]);
 
-  // ── Load local RoomClient snapshot & claim per-tab Web Lock ───────────────
-  // If another live tab already holds the lock for `ownerTabId`, this tab is a
-  // duplicate of an open tab -> drop copied `unsyncedOps` to prevent doubling!
-  useEffect(() => {
+  // ── Load local SyncClient snapshot synchronously before paint (no Web Locks needed!) ──
+  useLayoutEffect(() => {
     setPeers([]);
-    setRejectedDraft(null);
+    setRejectedDraftCopied(false);
+    composingRef.current = false;
+    setComposingText(null);
+    deferredRemoteRef.current = [];
+
     if (!email || !selectedId) {
       clientRef.current = null;
-      setReadyNoteId(null);
       syncUiFromClient();
       return;
     }
 
-    let cancelled = false;
-    let releaseLock: (() => void) | null = null;
     const noteId = selectedId;
-
-    let rc: RoomClient;
+    let rc: SyncClient;
     try {
       const saved = sessionStorage.getItem(storageKey(noteId));
-      rc = saved ? RoomClient.load(saved) : new RoomClient();
+      rc = saved ? SyncClient.load(saved, { roomId: noteId }) : new SyncClient({ roomId: noteId });
     } catch {
-      rc = new RoomClient();
+      rc = new SyncClient({ roomId: noteId });
     }
     clientRef.current = rc;
     syncUiFromClient();
+  }, [email, selectedId, storageKey, syncUiFromClient]);
 
-    const holdLock = (lockName: string) => {
-      if (typeof navigator === "undefined" || !navigator.locks) return;
-      void navigator.locks.request(lockName, { mode: "exclusive" }, () => {
-        if (cancelled) return;
-        return new Promise<void>((resolve) => {
-          releaseLock = resolve;
-        });
-      });
-    };
-
-    if (typeof navigator !== "undefined" && navigator.locks) {
-      const lockName = `chorus:tab:${noteId}:${rc.getOwnerTabId()}`;
-      void navigator.locks
-        .request(lockName, { mode: "exclusive", ifAvailable: true }, (lock) => {
-          if (cancelled) return;
-          if (!lock) {
-            rc.dropUnsyncedOps();
-            rc.setOwnerTabId(crypto.randomUUID());
-            persistLocalClient(noteId, rc);
-            syncUiFromClient();
-            setReadyNoteId(noteId);
-            holdLock(`chorus:tab:${noteId}:${rc.getOwnerTabId()}`);
-            return;
-          }
-          persistLocalClient(noteId, rc);
-          setReadyNoteId(noteId);
-          return new Promise<void>((resolve) => {
-            releaseLock = resolve;
-          });
-        })
-        .catch(() => {
-          if (!cancelled) setReadyNoteId(noteId);
-        });
-    } else {
-      setReadyNoteId(noteId);
-    }
-
-    return () => {
-      cancelled = true;
-      releaseLock?.();
-      releaseLock = null;
-    };
-  }, [email, persistLocalClient, selectedId, storageKey, syncUiFromClient]);
-
-  const sendOpsChunked = useCallback((ws: WebSocket, ops: FugueOp[]) => {
-    if (ops.length === 0 || ws.readyState !== WebSocket.OPEN) return;
-    for (const chunk of chunkOps(ops)) {
-      const out: ClientRoomMessage = { type: "ops", ops: chunk };
+  const sendChunks = useCallback((ws: WebSocket, chunks: FugueOp[][]) => {
+    if (chunks.length === 0 || ws.readyState !== WebSocket.OPEN) return;
+    for (const ops of chunks) {
+      const out: ClientRoomMessage = { type: "ops", ops };
       ws.send(JSON.stringify(out));
     }
   }, []);
 
   // ── Live NoteRoom WebSocket + Dotted Version Vector Delta Sync ────────────
   useEffect(() => {
-    if (!email || !selectedId || readyNoteId !== selectedId || !online) {
+    if (!email || !selectedId || !online) {
       clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
       roomWsRef.current = null;
@@ -518,138 +483,209 @@ export function App() {
     }
 
     let closed = false;
+    let stopReconnect = false;
     let retryTimer: number | null = null;
+    let reconnectDelayMs = 1_000;
     const noteId = selectedId;
 
     const connect = () => {
-      if (closed) return;
-      const rc = clientRef.current ?? new RoomClient();
-      clientRef.current = rc;
+      if (closed || stopReconnect) return;
+      if (!clientRef.current || clientRef.current.getRoomId() !== noteId) {
+        clientRef.current = new SyncClient({ roomId: noteId });
+      }
       const ws = new WebSocket(`${wsOrigin()}/api/notes/${encodeURIComponent(noteId)}/ws`);
       roomWsRef.current = ws;
 
+      const scheduleOrRun = (fn: () => void) => {
+        if (composingRef.current) {
+          deferredRemoteRef.current.push(fn);
+        } else {
+          fn();
+        }
+      };
+
+      const handleWelcome = (msg: SyncWelcomeMessage) => {
+        if (closed || roomWsRef.current !== ws) return;
+        let chunksToSend: FugueOp[][] = [];
+        let mismatch = false;
+        runWithAnchoredCaret(noteId, (rc) => {
+          const res = rc.onWelcome(msg);
+          if (res.mismatch) {
+            mismatch = true;
+            return;
+          }
+          chunksToSend = res.chunks;
+        });
+        if (mismatch) {
+          stopReconnect = true;
+          setWsConnected(false);
+          setNotice({ kind: "denied", text: "Room identity mismatch — stopped syncing." });
+          ws.close(1008, "Room mismatch");
+          return;
+        }
+        setWsConnected(true);
+        if (chunksToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
+          sendChunks(ws, chunksToSend);
+        } else {
+          reconnectDelayMs = 1_000;
+        }
+      };
+
+      const handleRemoteOps = (ops: FugueOp[]) => {
+        if (closed || roomWsRef.current !== ws) return;
+        runWithAnchoredCaret(noteId, (rc) => {
+          rc.onRemoteOps(ops);
+        });
+      };
+
+      const handleRejected = (msg: SyncRejectedMessage) => {
+        if (closed || roomWsRef.current !== ws) return;
+        const rc = clientRef.current;
+        if (!rc) return;
+        const prevText = rc.getText();
+        const rb = rc.onRejected(msg);
+        if (rb.ignored) return;
+        setWsConnected(false);
+        setNotice({ kind: "denied", text: rb.reason });
+        if (rb.rejectedText.length > 0) {
+          setRejectedDraftCopied(false);
+        }
+        persistLocalClient(noteId, rc);
+        if (rc.getText() !== prevText) {
+          flushSync(() => {
+            syncUiFromClient();
+          });
+        } else {
+          syncUiFromClient();
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(rb.resyncHello));
+        }
+      };
+
+      const handleRevoked = (reason: string) => {
+        if (closed || roomWsRef.current !== ws) return;
+        stopReconnect = true;
+        setWsConnected(false);
+        setNotice({ kind: "denied", text: reason });
+        const rc = clientRef.current;
+        if (rc) {
+          const rb = rc.onRejected({ type: "rejected", reason, fullOps: [] });
+          if (rb.rejectedText.length > 0) {
+            setRejectedDraftCopied(false);
+          }
+          try {
+            sessionStorage.removeItem(storageKey(noteId));
+          } catch {
+            // ignore
+          }
+          syncUiFromClient();
+        }
+        ws.close(1008, "Access revoked");
+      };
+
       ws.onopen = () => {
         if (closed) return;
-        setWsConnected(true);
-        const cur = clientRef.current ?? new RoomClient();
+        const cur = clientRef.current ?? new SyncClient({ roomId: noteId });
         clientRef.current = cur;
-        const msg: ClientRoomMessage = {
-          type: "sync",
-          syncState: cur.getSyncStateForHandshake(),
-        };
-        ws.send(JSON.stringify(msg));
+        ws.send(JSON.stringify(cur.createHelloMessage()));
       };
 
       ws.onmessage = (ev) => {
         if (closed) return;
-        let msg: ServerRoomMessage;
+        let rawMsg: unknown;
         try {
-          msg = JSON.parse(String(ev.data)) as ServerRoomMessage;
+          rawMsg = JSON.parse(String(ev.data));
         } catch {
           return;
         }
 
-        if (msg.type === "welcome") {
-          let opsToSend: FugueOp[] = [];
-          runWithAnchoredCaret(noteId, (rc) => {
-            const res = rc.onWelcome(msg);
-            opsToSend = res.opsToSend;
-            return res.remapAnchor;
-          });
-          if (opsToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
-            sendOpsChunked(ws, opsToSend);
+        const syncMsg = parseServerMessage(rawMsg, { maxOps: 200_000 });
+        if (syncMsg) {
+          if (syncMsg.type === "welcome") {
+            scheduleOrRun(() => handleWelcome(syncMsg));
+            return;
           }
-          setPeers(msg.peers);
-          setNotes((prev) =>
-            prev.map((n) => {
-              if (n.id !== msg.note.id) return n;
-              if (n.id === editingTitleIdRef.current) {
-                return { ...msg.note, title: n.title };
-              }
-              return msg.note;
-            }),
-          );
-          return;
-        }
-
-        if (msg.type === "ack") {
-          const rc = clientRef.current;
-          if (rc) {
-            rc.onAck(msg.keys);
-            persistLocalClient(noteId, rc);
-          }
-          return;
-        }
-
-        if (msg.type === "ops") {
-          runWithAnchoredCaret(noteId, (rc) => {
-            rc.onRemoteOps(msg.ops);
-          });
-          return;
-        }
-
-        if (msg.type === "meta") {
-          setNotes((prev) =>
-            prev.map((n) => {
-              if (n.id !== msg.note.id) return n;
-              if (n.id === editingTitleIdRef.current) {
-                return { ...msg.note, title: n.title };
-              }
-              return msg.note;
-            }),
-          );
-          return;
-        }
-
-        if (msg.type === "presence") {
-          setPeers(msg.peers);
-          return;
-        }
-
-        if (msg.type === "rejected") {
-          setNotice({ kind: "denied", text: msg.reason });
-          const rc = clientRef.current;
-          if (rc) {
-            const hadUnsynced = rc.hasUnsyncedOps();
-            const textBeforeRollback = rc.getText();
-            rc.onRejected(msg);
-            if (hadUnsynced && textBeforeRollback && textBeforeRollback !== rc.getText()) {
-              setRejectedDraft({ text: textBeforeRollback, copied: false });
-            }
-            if (msg.myRole === null) {
-              try {
-                sessionStorage.removeItem(storageKey(noteId));
-              } catch {
-                // ignore
-              }
-            } else {
+          if (syncMsg.type === "ack") {
+            const rc = clientRef.current;
+            if (rc) {
+              const { needsResync } = rc.onAck(syncMsg.keys);
+              reconnectDelayMs = 1_000;
               persistLocalClient(noteId, rc);
-              // Reconnect to obtain a fresh replicaId so counters are never reused after rollback
-              ws.close(1000, "resync");
+              if (needsResync && ws.readyState === WebSocket.OPEN) {
+                setWsConnected(false);
+                ws.send(JSON.stringify(rc.createHelloMessage()));
+              }
             }
-            syncUiFromClient();
+            return;
           }
+          if (syncMsg.type === "ops") {
+            scheduleOrRun(() => handleRemoteOps(syncMsg.ops));
+            return;
+          }
+          if (syncMsg.type === "rejected") {
+            scheduleOrRun(() => handleRejected(syncMsg));
+            return;
+          }
+        }
+
+        if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) return;
+        const chorusMsg = rawMsg as Record<string, unknown>;
+
+        if (chorusMsg.type === "meta" && chorusMsg.note && typeof chorusMsg.note === "object") {
+          const note = chorusMsg.note as NoteSummary;
+          setNotes((prev) =>
+            prev.map((n) => {
+              if (n.id !== note.id) return n;
+              if (n.id === editingTitleIdRef.current) {
+                return { ...note, title: n.title };
+              }
+              return note;
+            }),
+          );
           return;
         }
 
-        if (msg.type === "deleted") {
+        if (chorusMsg.type === "presence" && Array.isArray(chorusMsg.peers)) {
+          setPeers(chorusMsg.peers as PresencePeer[]);
+          return;
+        }
+
+        if (chorusMsg.type === "revoked") {
+          const reason =
+            typeof chorusMsg.reason === "string"
+              ? chorusMsg.reason
+              : "Your access to this note was revoked.";
+          scheduleOrRun(() => handleRevoked(reason));
+          return;
+        }
+
+        if (chorusMsg.type === "deleted") {
+          stopReconnect = true;
           try {
             sessionStorage.removeItem(storageKey(noteId));
           } catch {
             // ignore
           }
           setNotice({ kind: "denied", text: "This note was deleted." });
+          return;
+        }
+
+        if (chorusMsg.type === "error" && typeof chorusMsg.message === "string") {
+          setNotice({ kind: "denied", text: chorusMsg.message });
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (roomWsRef.current === ws) {
           roomWsRef.current = null;
           setWsConnected(false);
           clientRef.current?.onDisconnect();
         }
-        if (!closed && online) {
-          retryTimer = window.setTimeout(connect, 1200);
+        if (!closed && online && !stopReconnect && ev.code !== 1008) {
+          const delay = reconnectDelayMs;
+          reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
+          retryTimer = window.setTimeout(connect, delay);
         }
       };
     };
@@ -658,6 +694,7 @@ export function App() {
 
     return () => {
       closed = true;
+      deferredRemoteRef.current = [];
       if (retryTimer) window.clearTimeout(retryTimer);
       clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
@@ -668,10 +705,9 @@ export function App() {
     email,
     online,
     persistLocalClient,
-    readyNoteId,
     runWithAnchoredCaret,
     selectedId,
-    sendOpsChunked,
+    sendChunks,
     storageKey,
     syncUiFromClient,
   ]);
@@ -688,21 +724,22 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const flushLocalResult = (opsToSend: FugueOp[]) => {
+  const flushLocalResult = (chunks: FugueOp[][]) => {
     if (!selectedId || !clientRef.current) return;
     persistLocalClient(selectedId, clientRef.current);
     syncUiFromClient();
     const ws = roomWsRef.current;
-    if (online && opsToSend.length > 0 && ws && ws.readyState === WebSocket.OPEN) {
-      sendOpsChunked(ws, opsToSend);
+    if (online && chunks.length > 0 && ws && ws.readyState === WebSocket.OPEN) {
+      sendChunks(ws, chunks);
     }
   };
 
   const runLocalUndoRedo = (kind: "undo" | "redo", focusTextarea = false) => {
+    if (composingRef.current) return;
     const rc = clientRef.current;
     if (!rc) return;
     const prevText = rc.getText();
-    const { opsToSend, caretAnchor } = kind === "undo" ? rc.undo() : rc.redo();
+    const { chunks, caretAnchor } = kind === "undo" ? rc.undo() : rc.redo();
     if (caretAnchor && rc.getText() !== prevText) {
       pendingSelectionRef.current = { start: caretAnchor, end: caretAnchor };
       if (focusTextarea && textareaRef.current) {
@@ -711,7 +748,7 @@ export function App() {
     } else {
       pendingSelectionRef.current = null;
     }
-    flushLocalResult(opsToSend);
+    flushLocalResult(chunks);
   };
 
   const sendCursorAnchor = () => {
@@ -967,6 +1004,17 @@ export function App() {
             className="ghost-text-btn"
             onClick={async () => {
               await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+              try {
+                const suffix = `_${email}`;
+                for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                  const k = sessionStorage.key(i);
+                  if (k && k.startsWith("chorus_sync_v5_") && k.endsWith(suffix)) {
+                    sessionStorage.removeItem(k);
+                  }
+                }
+              } catch {
+                // ignore
+              }
               setEmail(null);
               setNotes([]);
               setSelectedId(null);
@@ -1087,7 +1135,22 @@ export function App() {
               </div>
             )}
 
-            {rejectedDraft && (
+            {storageWarning && (
+              <div className="inline-banner denied">
+                <span>Browser storage is full — offline backup could not be saved locally.</span>
+                <button
+                  className="ghost-text-btn"
+                  onClick={() => {
+                    storageWarningDismissedRef.current = true;
+                    setStorageWarning(false);
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {rejectedDraftText && (
               <div className="inline-banner denied">
                 <span>Your unsaved draft was preserved locally before rollback.</span>
                 <div className="header-group">
@@ -1095,16 +1158,27 @@ export function App() {
                     className="ghost-text-btn"
                     onClick={async () => {
                       try {
-                        await navigator.clipboard.writeText(rejectedDraft.text);
-                        setRejectedDraft((prev) => (prev ? { ...prev, copied: true } : null));
+                        await navigator.clipboard.writeText(rejectedDraftText);
+                        setRejectedDraftCopied(true);
                       } catch {
                         // ignore clipboard errors
                       }
                     }}
                   >
-                    {rejectedDraft.copied ? "Copied!" : "Copy unsaved text"}
+                    {rejectedDraftCopied ? "Copied!" : "Copy unsaved text"}
                   </button>
-                  <button className="ghost-text-btn" onClick={() => setRejectedDraft(null)}>
+                  <button
+                    className="ghost-text-btn"
+                    onClick={() => {
+                      const rc = clientRef.current;
+                      if (rc) {
+                        rc.clearRejectedRecoveryText();
+                        if (selectedId) persistLocalClient(selectedId, rc);
+                      }
+                      setRejectedDraftText("");
+                      setRejectedDraftCopied(false);
+                    }}
+                  >
                     Dismiss
                   </button>
                 </div>
@@ -1156,12 +1230,29 @@ export function App() {
                   <textarea
                     ref={textareaRef}
                     className="paper-body"
-                    value={docText}
+                    value={composingText ?? docText}
                     readOnly={isViewer && online}
                     placeholder={isViewer ? "View-only note." : "Start writing…"}
                     onSelect={sendCursorAnchor}
                     onKeyUp={sendCursorAnchor}
                     onClick={sendCursorAnchor}
+                    onCompositionStart={(e) => {
+                      composingRef.current = true;
+                      setComposingText(e.currentTarget.value);
+                    }}
+                    onCompositionEnd={(e) => {
+                      composingRef.current = false;
+                      const finalValue = e.currentTarget.value;
+                      setComposingText(null);
+                      pendingSelectionRef.current = null;
+                      if (clientRef.current) {
+                        const { chunks } = clientRef.current.applyLocalText(finalValue);
+                        flushLocalResult(chunks);
+                        sendCursorAnchor();
+                      }
+                      const queued = deferredRemoteRef.current.splice(0);
+                      for (const fn of queued) fn();
+                    }}
                     onKeyDown={(e) => {
                       if (isViewer && online) return;
                       const mod = e.metaKey || e.ctrlKey;
@@ -1176,10 +1267,14 @@ export function App() {
                       }
                     }}
                     onChange={(e) => {
+                      if (composingRef.current || (e.nativeEvent as InputEvent).isComposing) {
+                        setComposingText(e.target.value);
+                        return;
+                      }
                       pendingSelectionRef.current = null;
                       if (!clientRef.current) return;
-                      const { opsToSend } = clientRef.current.applyLocalText(e.target.value);
-                      flushLocalResult(opsToSend);
+                      const { chunks } = clientRef.current.applyLocalText(e.target.value);
+                      flushLocalResult(chunks);
                       sendCursorAnchor();
                     }}
                   />
@@ -1208,7 +1303,9 @@ export function App() {
           <footer className="paper-footer">
             <span>
               {wordCount(docText)} words
-              {docNodeCount >= 9000 ? ` · ${docNodeCount.toLocaleString()}/12,000 node limit` : ""}
+              {docNodeCount >= Math.floor(MAX_DOC_NODES * 0.75)
+                ? ` · ${docNodeCount.toLocaleString()}/${MAX_DOC_NODES.toLocaleString()} node limit`
+                : ""}
             </span>
             <div className="header-group">
               {canUndo && (

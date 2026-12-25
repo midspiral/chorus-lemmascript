@@ -1,10 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
-import { canApplyOpFast, FugueDoc, type CursorAnchor, type FugueOp, type SyncState } from "fugue-lemmascript";
+import {
+  chunkOps,
+  FugueDoc,
+  parseCursorAnchor,
+  SyncRoom,
+  type CursorAnchor,
+  type FugueOp,
+} from "fugue-lemmascript";
 import {
   colorForEmail,
-  fugueOpKey,
   isValidEmail,
-  type ClientRoomMessage,
+  MAX_DOC_NODES,
+  MAX_OPS_PER_MSG,
   type NoteMember,
   type NoteSummary,
   type PresencePeer,
@@ -23,10 +30,6 @@ export interface Env extends StytchConfig, ResendConfig {
 }
 
 const MAX_BYTES = 512_000;
-const MAX_OPS_PER_MSG = 4_000;
-// Leaves comfortable headroom under Cloudflare SQLite DO's 8 MB per-key storage limit
-// (~2.8–4.1 MB for a full 12,000-node note even with non-Latin-1 characters & tombstones)
-const MAX_DOC_NODES = 12_000;
 const OTP_TTL_SECONDS = 10 * 60;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_FAILED_PER_EMAIL = 10; // across ALL challenges for an email / 10 min
@@ -237,97 +240,6 @@ function normalizeEmail(raw: unknown): string | null {
 
 function parseRole(raw: unknown): Role | null {
   return raw === "owner" || raw === "editor" || raw === "viewer" ? raw : null;
-}
-
-function isNonNegSafeInt(v: unknown): v is number {
-  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-}
-
-function isNonNegIntKey(k: string): boolean {
-  if (k.length === 0) return false;
-  const n = Number(k);
-  return Number.isSafeInteger(n) && n >= 0 && String(n) === k;
-}
-
-function isDotKey(raw: unknown): raw is string {
-  if (typeof raw !== "string") return false;
-  const colon = raw.indexOf(":");
-  if (colon <= 0 || colon !== raw.lastIndexOf(":")) return false;
-  const left = raw.slice(0, colon);
-  const right = raw.slice(colon + 1);
-  if (!isNonNegIntKey(left) || !isNonNegIntKey(right)) return false;
-  return Number(left) >= 1 && Number(right) >= 1;
-}
-
-function isValidFugueId(x: unknown): x is { replica: number; counter: number } {
-  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
-  const o = x as Record<string, unknown>;
-  return isNonNegSafeInt(o.replica) && isNonNegSafeInt(o.counter);
-}
-
-function isValidParentId(x: unknown): x is { replica: number; counter: number } {
-  if (!isValidFugueId(x)) return false;
-  return (x.replica === 0 && x.counter === 0) || (x.replica > 0 && x.counter > 0);
-}
-
-function isSingleCodePoint(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  if (value.length === 1) return true;
-  if (value.length === 2) {
-    const hi = value.charCodeAt(0);
-    const lo = value.charCodeAt(1);
-    return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff;
-  }
-  return false;
-}
-
-function isValidFugueOp(x: unknown): x is FugueOp {
-  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
-  const o = x as Record<string, unknown>;
-  if (o.tag === "insert") {
-    if (
-      !isValidFugueId(o.id) ||
-      o.id.replica <= 0 ||
-      o.id.counter <= 0 ||
-      !isValidParentId(o.parent) ||
-      (o.side !== "left" && o.side !== "right") ||
-      !isSingleCodePoint(o.value)
-    ) {
-      return false;
-    }
-    // Enforce NoLeftChildrenOfRoot (matches fugue-lemmascript's verified isValidTree / canApplyOpFast)
-    if (o.parent.replica === 0 && o.parent.counter === 0 && o.side === "left") {
-      return false;
-    }
-    return true;
-  }
-  if (o.tag === "delete") {
-    return isValidFugueId(o.target) && o.target.replica > 0 && o.target.counter > 0;
-  }
-  return false;
-}
-
-function isValidSyncState(x: unknown): x is SyncState {
-  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
-  const o = x as Record<string, unknown>;
-  if (!o.vv || typeof o.vv !== "object" || Array.isArray(o.vv)) return false;
-  if (!Array.isArray(o.dots) || !Array.isArray(o.deleted)) return false;
-  for (const [k, v] of Object.entries(o.vv as Record<string, unknown>)) {
-    if (!isNonNegIntKey(k) || !isNonNegSafeInt(v)) return false;
-  }
-  for (const d of o.dots) {
-    if (!isDotKey(d)) return false;
-  }
-  for (const d of o.deleted) {
-    if (!isDotKey(d)) return false;
-  }
-  return true;
-}
-
-function isValidAnchor(x: unknown): x is CursorAnchor {
-  if (!x || typeof x !== "object") return false;
-  const o = x as Record<string, unknown>;
-  return isValidFugueId(o.id) && (o.bias === "left" || o.bias === "right");
 }
 
 // ── Durable Object 1: UserIndex (per-email sidebar + OTP + IP rate limits) ──
@@ -633,46 +545,133 @@ export class UserIndex extends DurableObject<Env> {
   }
 }
 
-// ── Durable Object 2: NoteRoom (per-note Fugue CRDT + Hibernatable WS) ──────
+// ── Durable Object 2: NoteRoom (per-note SyncRoom + SQLite batches + Hibernatable WS) ──
 
 interface NoteMeta {
   id: string;
   title: string;
   members: Record<string, Role>;
-  /** Strictly monotonic: EVERY WebSocket connection gets a fresh replicaId (`>= 2`). */
-  nextReplicaId: number;
+  /** Legacy pre-v0.2 field retained as optional for backwards-compatible KV reads. */
+  nextReplicaId?: number;
   updatedAt: number;
   deleted: boolean;
 }
 
 interface SocketAttachment {
+  sid: string;
   email: string;
-  replicaId: number;
   color: string;
   anchor?: CursorAnchor;
 }
 
+interface SessionMeta {
+  email: string;
+  role: Role;
+}
+
 export class NoteRoom extends DurableObject<Env> {
   private meta: NoteMeta | null = null;
-  private doc: FugueDoc = new FugueDoc(1);
+  private room: SyncRoom<SessionMeta> | null = null;
   private loadError: string | null = null;
   private lastIndexSyncAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const savedMeta = await ctx.storage.get<NoteMeta>("meta");
-      const savedDoc = await ctx.storage.get<string>("doc");
-      if (savedMeta) this.meta = savedMeta;
-      if (savedDoc) {
-        try {
-          this.doc = FugueDoc.load(savedDoc, 1);
-        } catch (err) {
-          // NEVER silently replace a failed doc load with an empty doc
-          this.loadError = err instanceof Error ? err.message : String(err);
-          console.error("NoteRoom failed to load saved FugueDoc:", this.loadError);
+      try {
+        this.ensureSchema();
+        const savedMeta = await ctx.storage.get<NoteMeta>("meta");
+        const savedLegacyDoc = await ctx.storage.get<string>("doc");
+        if (savedMeta) {
+          this.meta = savedMeta;
+          if (!savedMeta.deleted) {
+            const batches: FugueOp[][] = [];
+            const batchRows = this.ctx.storage.sql
+              .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
+              .toArray();
+            let legacyOps: FugueOp[] = [];
+            if (savedLegacyDoc) {
+              const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
+              legacyOps = legacyDoc.getOpLog();
+              if (legacyOps.length > 0) batches.push(legacyOps);
+            }
+            for (const row of batchRows) {
+              const parsed = JSON.parse(String(row.ops_json)) as unknown;
+              if (!Array.isArray(parsed)) {
+                throw new Error("Corrupt fugue_batches row in SQLite storage");
+              }
+              if (parsed.length > 0) batches.push(parsed as FugueOp[]);
+            }
+            const ownerRows = this.ctx.storage.sql
+              .exec("SELECT replica_id, owner_email FROM replica_owners")
+              .toArray();
+            const owners: Array<[number, string]> = ownerRows.map((r) => [
+              Number(r.replica_id),
+              String(r.owner_email),
+            ]);
+
+            this.room = this.createSyncRoom(savedMeta.id, batches, owners);
+
+            // Seamlessly migrate legacy single-key KV "doc" snapshot to SQLite batch rows
+            if (savedLegacyDoc) {
+              if (batchRows.length === 0 && legacyOps.length > 0) {
+                const chunks = chunkOps(legacyOps, 2_000);
+                this.ctx.storage.transactionSync(() => {
+                  for (const chunk of chunks) {
+                    this.ctx.storage.sql.exec(
+                      "INSERT INTO fugue_batches (ops_json) VALUES (?)",
+                      JSON.stringify(chunk),
+                    );
+                  }
+                });
+              }
+              await ctx.storage.delete("doc");
+            }
+
+            // Re-register any open hibernated WebSockets on DO wakeup
+            for (const ws of this.ctx.getWebSockets()) {
+              const att = this.getAttachment(ws);
+              if (!att) continue;
+              const role = savedMeta.members[att.email];
+              if (role) {
+                this.room.connect(att.sid, { email: att.email, role });
+              }
+            }
+          }
         }
+      } catch (err) {
+        // NEVER silently replace a failed doc load with an empty doc
+        this.loadError = err instanceof Error ? err.message : String(err);
+        console.error("NoteRoom failed to load saved state:", this.loadError);
       }
+    });
+  }
+
+  private ensureSchema() {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS fugue_batches (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS replica_owners (replica_id INTEGER PRIMARY KEY, owner_email TEXT NOT NULL)",
+    );
+  }
+
+  private createSyncRoom(
+    roomId: string,
+    batches: FugueOp[][] = [],
+    owners: Array<[number, string]> = [],
+  ): SyncRoom<SessionMeta> {
+    return SyncRoom.fromOpBatches<SessionMeta>(batches, {
+      roomId,
+      maxNodes: MAX_DOC_NODES,
+      maxOpsPerMessage: MAX_OPS_PER_MSG,
+      canWrite: (_sid, sessionMeta) => {
+        if (!sessionMeta || !this.meta || this.meta.deleted) return false;
+        const role = this.meta.members[sessionMeta.email];
+        return role === "owner" || role === "editor";
+      },
+      getOwnerId: (_sid, sessionMeta) => sessionMeta?.email,
+      replicaOwners: owners,
     });
   }
 
@@ -704,8 +703,10 @@ export class NoteRoom extends DurableObject<Env> {
 
   private getAttachment(ws: WebSocket): SocketAttachment | null {
     try {
-      const att = ws.deserializeAttachment() as SocketAttachment | null;
-      return att && typeof att.email === "string" ? att : null;
+      const att = ws.deserializeAttachment() as Partial<SocketAttachment> | null;
+      return att && typeof att.sid === "string" && typeof att.email === "string"
+        ? (att as SocketAttachment)
+        : null;
     } catch {
       return null;
     }
@@ -725,7 +726,7 @@ export class NoteRoom extends DurableObject<Env> {
       if (att && this.meta && this.meta.members[att.email]) {
         peers.push({
           email: att.email,
-          replicaId: att.replicaId,
+          sessionId: att.sid,
           color: att.color,
           anchor: att.anchor,
         });
@@ -812,43 +813,18 @@ export class NoteRoom extends DurableObject<Env> {
     await Promise.allSettled(tasks);
   }
 
-  private async persist() {
-    if (!this.meta || this.loadError) return;
-    await this.ctx.storage.put({
-      meta: this.meta,
-      doc: this.doc.save(),
-    });
-  }
-
-  /**
-   * Verify every op in `batch` has all causal parents/targets present either in
-   * `this.doc` already or created earlier in `batch` — rejecting missing-parent
-   * ops instead of buffering orphans!
-   */
-  private hasAllCausalParents(batch: FugueOp[]): boolean {
-    const known = new Set<string>(["0:0"]);
-    for (const node of this.doc.getTree()) {
-      known.add(`${node.id.replica}:${node.id.counter}`);
-    }
-    for (const op of batch) {
-      if (op.tag === "insert") {
-        if (!known.has(`${op.parent.replica}:${op.parent.counter}`)) {
-          return false;
-        }
-        known.add(`${op.id.replica}:${op.id.counter}`);
-      } else {
-        if (!known.has(`${op.target.replica}:${op.target.counter}`)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     if (typeof raw !== "string") return;
     const att = this.getAttachment(ws);
-    if (!att || !this.meta || this.meta.deleted || this.loadError) {
+    if (!att) {
+      try {
+        ws.close(1012, "Protocol upgrade — reconnecting");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (!this.meta || this.meta.deleted || !this.room || this.loadError) {
       try {
         ws.close(1008, this.loadError ? "Note storage error" : "Note unavailable");
       } catch {
@@ -859,11 +835,10 @@ export class NoteRoom extends DurableObject<Env> {
 
     const myRole = this.meta.members[att.email];
     if (!myRole) {
+      this.room.disconnect(att.sid);
       this.sendWs(ws, {
-        type: "rejected",
+        type: "revoked",
         reason: "You no longer have access to this note.",
-        myRole: null,
-        fullOps: [],
       });
       try {
         ws.close(1008, "Access revoked");
@@ -873,169 +848,121 @@ export class NoteRoom extends DurableObject<Env> {
       return;
     }
 
+    // Idempotently ensure the woken hibernated socket is registered with its live role
+    this.room.connect(att.sid, { email: att.email, role: myRole });
+
     if (raw.length > MAX_BYTES) {
       this.sendWs(ws, {
         type: "rejected",
         reason: "Message exceeds maximum payload size.",
-        myRole,
-        fullOps: this.doc.getOpLog(),
+        fullOps: this.room.getOpLog(),
       });
       return;
     }
 
-    let msg: ClientRoomMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(raw) as ClientRoomMessage;
+      parsed = JSON.parse(raw);
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const msg = parsed as Record<string, unknown>;
 
-    if (msg.type === "sync" && isValidSyncState(msg.syncState)) {
+    if (msg.type === "hello") {
+      const res = await this.room.handleHelloAsync(att.sid, msg);
+      if (!res.ok) return;
       const summary = this.summaryFor(att.email);
       if (!summary) return;
-      const delta = this.doc.exportDelta(msg.syncState);
-      const serverSyncState = this.doc.getSyncState();
-      this.sendWs(ws, {
-        type: "welcome",
-        replicaId: att.replicaId,
-        note: summary,
-        serverSyncState,
-        delta,
-        peers: this.currentPeers(),
-      });
+      this.sendWs(ws, { type: "meta", note: summary });
+      this.sendWs(ws, { type: "presence", peers: this.currentPeers() });
+      this.sendWs(ws, res.welcome);
       return;
     }
 
-    if (msg.type === "cursor" && isValidAnchor(msg.anchor)) {
-      ws.serializeAttachment({ ...att, anchor: msg.anchor });
-      this.broadcastPresence();
+    if (msg.type === "cursor") {
+      const anchor = parseCursorAnchor(msg.anchor);
+      if (anchor) {
+        ws.serializeAttachment({ ...att, anchor });
+        this.broadcastPresence();
+      }
       return;
     }
 
-    if (msg.type === "ops" && Array.isArray(msg.ops)) {
-      if (myRole !== "owner" && myRole !== "editor") {
-        this.sendWs(ws, {
-          type: "rejected",
-          reason: "View-only access — your edit could not be saved.",
-          myRole,
-          fullOps: this.doc.getOpLog(),
-        });
-        return;
-      }
-
-      if (msg.ops.length === 0) return;
-
-      if (msg.ops.length > MAX_OPS_PER_MSG) {
-        this.sendWs(ws, {
-          type: "rejected",
-          reason: `Edit batch too large (max ${MAX_OPS_PER_MSG} operations per sync).`,
-          myRole,
-          fullOps: this.doc.getOpLog(),
-        });
-        return;
-      }
-
-      const validOps: FugueOp[] = [];
-      let insertOpsCount = 0;
-      for (const op of msg.ops) {
-        if (!isValidFugueOp(op)) {
-          this.sendWs(ws, {
-            type: "rejected",
-            reason: "Invalid CRDT operation.",
-            myRole,
-            fullOps: this.doc.getOpLog(),
-          });
-          return;
-        }
-        // Enforce PairwiseCompatible: every inserted op MUST carry this socket's assigned replicaId!
-        if (op.tag === "insert") {
-          if (op.id.replica !== att.replicaId) {
-            this.sendWs(ws, {
-              type: "rejected",
-              reason: `Replica ID mismatch (expected ${att.replicaId}, got ${op.id.replica}).`,
-              myRole,
-              fullOps: this.doc.getOpLog(),
-            });
-            return;
+    if (msg.type === "ops") {
+      const res = await this.room.handleOpsAsync(
+        att.sid,
+        msg.ops,
+        (newlyApplied, { newReplicaOwners }) => {
+          if (!this.meta || this.meta.deleted || this.loadError) {
+            throw new Error("Note unavailable");
           }
-          insertOpsCount += 1;
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              "INSERT INTO fugue_batches (ops_json) VALUES (?)",
+              JSON.stringify(newlyApplied),
+            );
+            for (const [repId, ownerEmail] of newReplicaOwners) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR IGNORE INTO replica_owners (replica_id, owner_email) VALUES (?, ?)",
+                repId,
+                ownerEmail,
+              );
+            }
+          });
+        },
+      );
+
+      if (!res.ok) {
+        if (res.rejected) {
+          this.sendWs(ws, res.rejected);
+        } else if (res.shouldCloseSocket) {
+          if (res.saveError) {
+            console.error("NoteRoom failed to persist batch:", res.saveError);
+          }
+          this.sendWs(ws, {
+            type: "error",
+            message: "Could not save edits — reconnecting…",
+          });
+          try {
+            ws.close(1011, "save failed");
+          } catch {
+            // ignore
+          }
         }
-        validOps.push(op);
-      }
-
-      // Reject missing causal parents instead of buffering orphans!
-      if (!this.hasAllCausalParents(validOps)) {
-        this.sendWs(ws, {
-          type: "rejected",
-          reason: "Missing causal parent — re-syncing from server.",
-          myRole,
-          fullOps: this.doc.getOpLog(),
-        });
         return;
       }
 
-      // Allow deletes even if the note is already at MAX_DOC_NODES; only cap new inserts
-      if (insertOpsCount > 0 && this.doc.nodeCount + insertOpsCount > MAX_DOC_NODES) {
-        this.sendWs(ws, {
-          type: "rejected",
-          reason: `Note reached the current ${MAX_DOC_NODES}-node limit (deletes are still allowed).`,
-          myRole,
-          fullOps: this.doc.getOpLog(),
-        });
-        return;
+      this.sendWs(ws, res.ack);
+
+      if (res.broadcast) {
+        for (const peerWs of this.activeSockets(ws)) {
+          const peerAtt = this.getAttachment(peerWs);
+          if (peerAtt && this.meta && this.meta.members[peerAtt.email]) {
+            this.sendWs(peerWs, res.broadcast);
+          }
+        }
       }
 
-      // Sanity check against verified iterative canApplyOpFast for single-op batches
-      if (validOps.length === 1 && !canApplyOpFast(this.doc.getTree(), validOps[0])) {
-        this.sendWs(ws, {
-          type: "rejected",
-          reason: "Operation not causally ready — re-syncing from server.",
-          myRole,
-          fullOps: this.doc.getOpLog(),
-        });
-        return;
-      }
-
-      let shouldSyncIndex = false;
-      await this.ctx.blockConcurrencyWhile(async () => {
-        if (!this.meta || this.meta.deleted || this.loadError) return;
-        this.doc.applyRemoteOps(validOps);
+      if (res.persistedOps.length > 0 && this.meta && !this.meta.deleted) {
         const now = Date.now();
         this.meta.updatedAt = now;
-        await this.persist();
+        try {
+          await this.ctx.storage.put("meta", this.meta);
+        } catch (err) {
+          console.error("NoteRoom failed to update meta.updatedAt:", err);
+        }
         if (now - this.lastIndexSyncAt >= 5_000) {
-          shouldSyncIndex = true;
+          this.ctx.waitUntil(this.syncUserIndexes());
         }
-      });
-
-      // Acknowledge persisted ops back to the sender so RoomClient promotes them to committedOps
-      this.sendWs(ws, {
-        type: "ack",
-        keys: validOps.map(fugueOpKey),
-      });
-
-      const broadcast: ServerRoomMessage = {
-        type: "ops",
-        ops: validOps,
-        fromEmail: att.email,
-        fromReplicaId: att.replicaId,
-      };
-      for (const peerWs of this.ctx.getWebSockets()) {
-        if (peerWs === ws) continue;
-        const peerAtt = this.getAttachment(peerWs);
-        if (peerAtt && this.meta.members[peerAtt.email]) {
-          this.sendWs(peerWs, broadcast);
-        }
-      }
-
-      if (shouldSyncIndex) {
-        this.ctx.waitUntil(this.syncUserIndexes());
       }
       return;
     }
   }
 
   webSocketClose(ws: WebSocket, code: number) {
+    const att = this.getAttachment(ws);
+    if (att) this.room?.disconnect(att.sid);
     try {
       ws.close(code === 1006 ? 1000 : code, "");
     } catch {
@@ -1045,6 +972,8 @@ export class NoteRoom extends DurableObject<Env> {
   }
 
   webSocketError(ws: WebSocket) {
+    const att = this.getAttachment(ws);
+    if (att) this.room?.disconnect(att.sid);
     try {
       ws.close(1011, "Connection interrupted");
     } catch {
@@ -1061,32 +990,27 @@ export class NoteRoom extends DurableObject<Env> {
       return json({ error: "Failed to load note state from durable storage." }, 500);
     }
 
-    // ── WebSocket Upgrade (ALWAYS allocates a strictly fresh monotonic replicaId) ──
+    // ── WebSocket Upgrade (zero storage writes; SyncClient brings its own 52-bit replicaId) ──
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      if (!viewerEmail || !this.meta || this.meta.deleted || !this.meta.members[viewerEmail]) {
+      const role = this.meta && !this.meta.deleted ? this.meta.members[viewerEmail] : undefined;
+      if (!viewerEmail || !role || !this.room) {
         return json({ error: "Access denied." }, 403);
       }
       if (this.ctx.getWebSockets().length >= 128) {
         return json({ error: "Too many collaborators connected." }, 429);
       }
 
-      let replicaId = 0;
-      await this.ctx.blockConcurrencyWhile(async () => {
-        if (!this.meta) return;
-        replicaId = this.meta.nextReplicaId;
-        this.meta.nextReplicaId += 1;
-        await this.ctx.storage.put("meta", this.meta);
-      });
-
+      const sid = randomHex(12);
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
       const attachment: SocketAttachment = {
+        sid,
         email: viewerEmail,
-        replicaId,
         color: colorForEmail(viewerEmail),
       };
       server.serializeAttachment(attachment);
+      this.room.connect(sid, { email: viewerEmail, role });
       this.broadcastPresence();
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -1105,22 +1029,26 @@ export class NoteRoom extends DurableObject<Env> {
       const title = typeof body.title === "string" ? body.title.slice(0, 200) : "Untitled";
       await this.ctx.blockConcurrencyWhile(async () => {
         if (this.meta && !this.meta.deleted) return;
+        this.ensureSchema();
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("DELETE FROM fugue_batches");
+          this.ctx.storage.sql.exec("DELETE FROM replica_owners");
+        });
         this.meta = {
           id: noteId,
           title: title || "Untitled",
           members: { [viewerEmail]: "owner" },
-          nextReplicaId: 2,
           updatedAt: Date.now(),
           deleted: false,
         };
-        this.doc = new FugueDoc(1);
-        await this.persist();
+        this.room = this.createSyncRoom(noteId);
+        await this.ctx.storage.put("meta", this.meta);
       });
       await this.syncUserIndexes();
       return json(this.summaryFor(viewerEmail), 201);
     }
 
-    if (!this.meta || this.meta.deleted) {
+    if (!this.meta || this.meta.deleted || !this.room) {
       return json({ error: "Note not found." }, 404);
     }
 
@@ -1133,9 +1061,9 @@ export class NoteRoom extends DurableObject<Env> {
     if (request.method === "GET" && url.pathname === "/state") {
       return json({
         note: this.summaryFor(viewerEmail),
-        text: this.doc.toString(),
-        syncState: this.doc.getSyncState(),
-        ops: this.doc.getOpLog(),
+        text: this.room.getText(),
+        syncState: this.room.getDoc().getSyncState(),
+        ops: this.room.getOpLog(),
       });
     }
 
@@ -1179,6 +1107,12 @@ export class NoteRoom extends DurableObject<Env> {
         this.meta.updatedAt = Date.now();
         await this.ctx.storage.put("meta", this.meta);
       });
+      for (const ws of this.ctx.getWebSockets()) {
+        const att = this.getAttachment(ws);
+        if (att && att.email === targetEmail) {
+          this.room.updateSessionMeta(att.sid, { email: targetEmail, role });
+        }
+      }
       this.broadcastMeta();
       await this.syncUserIndexes();
       return json(this.summaryFor(viewerEmail));
@@ -1205,11 +1139,10 @@ export class NoteRoom extends DurableObject<Env> {
       for (const ws of this.ctx.getWebSockets()) {
         const att = this.getAttachment(ws);
         if (att && att.email === targetEmail) {
+          this.room.disconnect(att.sid);
           this.sendWs(ws, {
-            type: "rejected",
+            type: "revoked",
             reason: "Your access to this note was revoked.",
-            myRole: null,
-            fullOps: [],
           });
           try {
             ws.close(1008, "Access revoked");
@@ -1238,7 +1171,13 @@ export class NoteRoom extends DurableObject<Env> {
         if (!this.meta) return;
         this.meta.deleted = true;
         this.meta.members = {};
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("DELETE FROM fugue_batches");
+          this.ctx.storage.sql.exec("DELETE FROM replica_owners");
+        });
+        await this.ctx.storage.delete("doc");
         await this.ctx.storage.put("meta", this.meta);
+        this.room = null;
       });
       for (const ws of this.ctx.getWebSockets()) {
         this.sendWs(ws, { type: "deleted", noteId: deletedId });

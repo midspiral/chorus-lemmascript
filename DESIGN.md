@@ -3,22 +3,25 @@
 Chorus is a local-first, real-time collaborative notes app built on
 **Cloudflare Workers + SQLite Durable Objects + Hibernatable WebSockets** and
 powered by [`fugue-lemmascript`](https://github.com/midspiral/fugue-lemmascript)
-(2,622 Dafny VCs, 0 axioms).
+(15,292 Dafny VCs, 0 axioms; 9.86M TLC protocol states).
 
 ## Architecture
 
 ```
 Browser (React 19 + Vite SPA)
-  ├─ RoomClient (src/roomClient.ts — shared with MBT, backed by fugue-lemmascript)
-  │    ├─ Pre-welcome & duplicate-tab op re-IDing (enforces PairwiseCompatible)
-  │    ├─ Dotted Version Vector delta sync on offline reconnect
-  │    ├─ Tombstone-safe CursorAnchors for caret stability & live presence
-  │    └─ Per-tab persistence in sessionStorage (survives reload; clears on tab close)
+  ├─ SyncClient (fugue-lemmascript — used directly by src/App.tsx & test/mbt.ts)
+  │    ├─ Immutable 52-bit CSPRNG replica IDs (no op remapping, no Web Locks!)
+  │    ├─ Required roomId binding (refuses cross-note merges/uploads)
+  │    ├─ Dotted Version Vector delta sync (`hello` <-> `welcome`) on reconnect
+  │    ├─ Single-press collaborative undo/redo that survives every reconnect
+  │    ├─ Tombstone-safe CursorAnchors, flushSync caret stability, and IME deferral
+  │    └─ Per-tab persistence in sessionStorage (survives reload; clears on sign-out/tab close)
   ├─ WebSocket (/api/notes/:id/ws) ──▶ NoteRoom (SQLite Durable Object per note)
-  │    ├─ Canonical FugueDoc snapshot + member roles + owned monotonic replica IDs
-  │    ├─ Enforces op.id.replica === socket.replicaId & active-socket uniqueness
-  │    ├─ Explicit rejection on viewer writes, replica mismatch, or oversized batches
-  │    └─ Preserves durable storage on load errors (never silently overwrites with empty doc)
+  │    ├─ SyncRoom (fugue-lemmascript) over SQLite `fugue_batches` + `replica_owners`
+  │    ├─ Atomic batch + `(replicaId, ownerEmail)` writes via `transactionSync`
+  │    ├─ Enforces RBAC (`canWrite`), cross-user replica ownership (`getOwnerId`), & causal validity
+  │    ├─ Seamless legacy single-key KV `"doc"` migration without overwriting load errors
+  │    └─ Closes with 1011 on transient storage failures so clients preserve & resend drafts
   └─ WebSocket (/api/index/ws)     ──▶ UserIndex (SQLite Durable Object per user)
        ├─ Real-time sidebar push on create / rename / edit / share / revoke / delete
        └─ Server-side salted, single-use, attempt-capped, rate-limited OTP challenges
@@ -29,44 +32,49 @@ Browser (React 19 + Vite SPA)
 Every verification layer owns a distinct, non-overlapping responsibility — with
 zero mock servers or unused build-time proofs:
 
-1. **LemmaScript + Dafny (`fugue-lemmascript`, 2,622 VCs, 0 axioms):**
-   Formally proves the CRDT data structure and iterative fast runtime running in
-   both the browser and the `NoteRoom` Durable Object: idempotence, commutativity,
-   Strong Eventual Consistency, forward + backward non-interleaving, traversal
-   bijection, iterative $O(N \log N)$ child index & explicit-stack DFS, and
-   tombstone-safe `CursorAnchor` bijection.
-2. **Quint Protocol Model (`specs/room.qnt`):**
-   Models 3 sessions (`alice`, `bob1`, `bob2`) against one `NoteRoom` DO —
-   covering edit-before-welcome, duplicated-tab `sessionStorage` cloning,
-   silent connection drops with in-flight edits, offline DVV delta sync, role
-   downgrades (`editor` ↔ `viewer`), and access revocation, with non-vacuous
-   invariants (`NoUnauthorizedCommitInv`, `PairwiseCompatibleInv`,
-   `ConnectedSyncedInv`, `UniqueActiveReplicasInv`, `RevokedNotConnectedInv`).
+1. **LemmaScript + Dafny + TLC (`fugue-lemmascript`, 15,292 VCs, 0 axioms, 9.86M TLC states):**
+   Formally proves the CRDT tree core, iterative fast runtime, DVV delta sync
+   convergence, atomic causal batch validation, single-press undo/redo, and
+   tombstone-safe `CursorAnchor` bijection — plus TLC model-checking of the
+   `SyncClient` ↔ `SyncRoom` protocol over 9.86M distinct states across reloads,
+   cloned tabs, silent drops, room restarts, async persistence, and chunked rejections.
+2. **Chorus RBAC & Multi-Tab Quint Model (`specs/room.qnt`):**
+   Models 3 `SyncClient` sessions (`alice`, `bob1`, `bob2`) against one `NoteRoom`
+   DO — covering edit-before-welcome, duplicated-tab `sessionStorage` cloning with
+   unsynced drafts (without Web Locks), silent connection drops with in-flight
+   edits, offline DVV delta sync, role downgrades (`editor` ↔ `viewer`), and
+   access revocation, with non-vacuous invariants (`NoUnauthorizedCommitInv`,
+   `PairwiseCompatibleInv`, `ConnectedSyncedInv`, `UniqueClientReplicasInv`,
+   `RevokedNotConnectedInv`).
 3. **Real-DO & Real-Client Model-Based Testing (`test/mbt.ts`):**
-   Replays 150 Quint traces by default (verified up to 400 traces / 8,400 steps)
-   **directly against the real bundled Cloudflare Worker, SQLite `NoteRoom` DO,
-   and production `RoomClient` (`src/roomClient.ts`)** — asserting bit-for-bit
-   `FugueDoc.treesEqual` convergence, unique active replica IDs, and exact state
-   parity on every step.
+   Replays 150 Quint traces by default **directly against the real bundled
+   Cloudflare Worker, SQLite `NoteRoom` DO, and production `SyncClient`** —
+   asserting bit-for-bit `FugueDoc.treesEqual` convergence, unique 52-bit replica
+   IDs, zero duplicated characters, and exact state parity on every step.
 4. **End-to-End Miniflare Integration Tests (`test/integration.test.ts`):**
    Tests server-side OTP secrecy (no hash/salt in cookie, single-use, 5-attempt
-   cap, send rate limit), live `UserIndex` sidebar push, edit-before-welcome
-   convergence, duplicate-tab replica reassignment, replica-ID spoofing
-   rejection, oversized-batch rejection, offline DVV delta sync, collaborative
-   Undo, anchored caret stability, and SQLite DO restart persistence.
+   cap, 10-attempt per-email cap, per-IP and per-`(IP, email)` rate limits),
+   RBAC 401/403/last-owner guards, live `UserIndex` sidebar push, edit-before-welcome
+   convergence, cloned tabs with unsynced drafts (no Web Locks), reload-before-ack,
+   cross-user `replica_owners` spoofing rejection (including after DO restart),
+   oversized-batch and orphan rejection, chunked 4,500-char pastes, collaborative
+   Undo/Redo, anchored caret stability, 12,000-node cap (deletes allowed), and
+   SQLite DO restart persistence.
 
 ## Scope
 
-- **Note size cap (`12,000` CRDT nodes):** `NoteRoom` caps new inserts at 12,000
-  CRDT nodes (including tombstones; deletes remain allowed) to keep single-key
-  snapshots (~2.8–4.1 MB even with non-Latin-1 characters and full tombstones)
-  comfortably under Cloudflare SQLite Durable Objects' 8 MB per-key storage limit.
-  Client sync automatically splits large pastes and offline batches into 1,000-op
-  messages, and preserves rejected unsaved drafts for one-click copy.
+- **Note size cap (`12,000` CRDT nodes):** `NoteRoom` persists ops in individual
+  SQLite `fugue_batches` rows (no single-key KV cliff and no `AUTOINCREMENT`
+  overhead) and caps new inserts at 12,000 CRDT nodes (deletes remain allowed) to
+  keep browser `sessionStorage` snapshots and rejection resync payloads fast and
+  well within per-origin quotas. `SyncClient` automatically splits large pastes
+  and offline batches into 1,000-op chunks and preserves visible rejected text in
+  document order for one-click copy.
 - **Offline persistence & cloned tabs:** Unsynced offline edits persist across
-  same-tab reloads in `sessionStorage` without persisting `replicaId`; live
-  duplicated tabs coordinate via Web Locks (`navigator.locks`) so a clone drops
-  the original tab's unsynced draft instead of doubling it.
+  same-tab reloads in `sessionStorage` without persisting `replicaId`. Cloned
+  tabs keep the copied offline draft with its original immutable `(replica, counter)`
+  IDs and mint a fresh 52-bit CSPRNG `replicaId` for future edits, so `SyncRoom`
+  deduplicates via `ApplyOpIdempotent` without Web Locks or text doubling.
 - **Sign-in brute-force bounds:** Server-side salted, single-use OTP challenges
   cap guesses at 5 per challenge and **10 total failed attempts per email across
   all challenges per 10 minutes**, alongside pre-send per-IP and per-`(IP, email)`

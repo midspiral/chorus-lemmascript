@@ -1,15 +1,16 @@
 /**
- * Real-Durable-Object & Real-RoomClient Model-Based Testing (`lemmascript-quint/connect`):
+ * Real-Durable-Object & Real-SyncClient Model-Based Testing (`lemmascript-quint/connect`):
  *
  * Replays Quint traces from `specs/room.qnt` directly against:
  *   - The REAL bundled Cloudflare Worker + SQLite `NoteRoom` Durable Object in Miniflare
- *   - Three REAL `RoomClient` instances (`src/roomClient.ts`, the exact sync controller
+ *     (backed by `fugue-lemmascript` `SyncRoom` + SQLite `fugue_batches` & `replica_owners`)
+ *   - Three REAL `SyncClient` instances (`fugue-lemmascript`, the exact sync controller
  *     used by `src/App.tsx`): `alice`, `bob1`, and `bob2` (exercising edit-before-welcome,
- *     duplicated-tab `sessionStorage` cloning, silent connection drop with in-flight edits,
- *     viewer rollback + reconnect, and revocation).
+ *     duplicated-tab `sessionStorage` cloning WITH unsynced drafts & zero Web Locks,
+ *     silent connection drops with in-flight edits, viewer rollback + resyncHello, and revocation).
  *
  * Every observed state field in `getState()` comes strictly from the real `NoteRoom` DO
- * and real `RoomClient` instances — zero shadow bookkeeping.
+ * and real `SyncClient` instances — zero shadow bookkeeping.
  */
 
 import assert from "node:assert/strict";
@@ -17,10 +18,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FugueDoc, type FugueOp } from "fugue-lemmascript";
+import { FugueDoc, SyncClient, type FugueOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { NoteSummary, ServerRoomMessage } from "../src/protocol.js";
-import { RoomClient } from "../src/roomClient.js";
 
 async function loadConnect() {
   for (const dir of [
@@ -133,13 +133,13 @@ const CHAR_TO_OP: Record<string, string> = {
   Q: "c2",
 };
 
-function assertNoDuplicateChars(text: string, label: string) {
+function assertNoDuplicateChars(text: string, label: string, traceLog: string[] = []) {
   const seen = new Set<string>();
   for (const ch of text) {
     assert.equal(
       seen.has(ch),
       false,
-      `Duplicated character '${ch}' detected in ${label}: ${JSON.stringify(text)}`,
+      `Duplicated character '${ch}' detected in ${label}: ${JSON.stringify(text)}\nTrace:\n${traceLog.join("\n")}`,
     );
     seen.add(ch);
   }
@@ -253,11 +253,11 @@ try {
       "revokeBob",
     ],
     createDriver() {
-      let noteId = "";
-      let clients: Record<SessionId, RoomClient> = {
-        alice: new RoomClient(),
-        bob1: new RoomClient(),
-        bob2: new RoomClient(),
+      let noteId = "init";
+      let clients: Record<SessionId, SyncClient> = {
+        alice: new SyncClient({ roomId: noteId }),
+        bob1: new SyncClient({ roomId: noteId }),
+        bob2: new SyncClient({ roomId: noteId }),
       };
       let sockets: Record<SessionId, WsInbox | null> = {
         alice: null,
@@ -265,6 +265,7 @@ try {
         bob2: null,
       };
       let serverRoleForBob: "editor" | "viewer" | "none" = "editor";
+      let traceLog: string[] = [];
 
       const jarFor = (s: SessionId) => (s === "alice" ? aliceJar : bobJar);
 
@@ -287,7 +288,8 @@ try {
           .nextWhere((m) => m.type === "ack")
           .then((m) => {
             const ack = m as Extract<ServerRoomMessage, { type: "ack" }>;
-            clients[sender].onAck(ack.keys);
+            const { needsResync } = clients[sender].onAck(ack.keys);
+            assert.equal(needsResync, false);
           });
 
         const otherConnected = SESSIONS.filter((p) => p !== sender && sockets[p] !== null);
@@ -308,25 +310,22 @@ try {
         activeInboxes.add(ws);
         sockets[s] = ws;
 
-        ws.send({ type: "sync", syncState: rc.getSyncStateForHandshake() });
+        ws.send(rc.createHelloMessage());
         const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
           ServerRoomMessage,
           { type: "welcome" }
         >;
-        const { opsToSend } = rc.onWelcome(welcome);
+        const { opsToSend, mismatch } = rc.onWelcome(welcome);
+        assert.equal(mismatch, null);
         return { ws, opsToSend };
       };
 
       return {
         async step(action: string, picks: Record<string, unknown>) {
           if (action === "init") {
+            traceLog = ["init"];
             closeAllInboxes();
             sockets = { alice: null, bob1: null, bob2: null };
-            clients = {
-              alice: new RoomClient(),
-              bob1: new RoomClient(),
-              bob2: new RoomClient(),
-            };
             serverRoleForBob = "editor";
 
             const created = (await (
@@ -337,6 +336,12 @@ try {
             ).json()) as NoteSummary;
             noteId = created.id;
 
+            clients = {
+              alice: new SyncClient({ roomId: noteId }),
+              bob1: new SyncClient({ roomId: noteId }),
+              bob2: new SyncClient({ roomId: noteId }),
+            };
+
             const inv = await api(aliceJar, `/api/notes/${noteId}/members`, {
               method: "POST",
               body: JSON.stringify({ email: "bob@example.com", role: "editor" }),
@@ -345,9 +350,11 @@ try {
 
             await connectAndWelcome("alice");
             await connectAndWelcome("bob1");
-            // bob2 intentionally stays disconnected & unassigned (replicaId = null)!
+            // bob2 intentionally stays disconnected (pre-welcome) with its own 52-bit replicaId!
             return;
           }
+
+          traceLog.push(`${action}(${JSON.stringify(picks)})`);
 
           if (action === "disconnect") {
             const s = String(picks.s) as SessionId;
@@ -362,7 +369,7 @@ try {
               : symOp.startsWith("b")
                 ? "bob1"
                 : "bob2";
-            // Drop socket silently BEFORE RoomClient learns it is offline!
+            // Drop socket silently BEFORE SyncClient learns it is offline!
             closeSocketOnly(s);
             // Client still thinks it is connected -> produces in-flight ops that never reach server
             const { opsToSend } = clients[s].insert(0, OP_TO_CHAR[symOp]);
@@ -373,9 +380,11 @@ try {
           }
 
           if (action === "duplicateBobTab") {
-            // Exact browser behavior when `bob1` is still open: Web Lock is already held
-            // by `bob1`, so `bob2` drops `bob1`'s unsynced draft (preventing text doubling!).
-            clients.bob2 = RoomClient.load(clients.bob1.save(), { dropUnsynced: true });
+            // Real browser clone WITHOUT Web Locks: keeps bob1's full snapshot (including unsynced ops!)
+            // and automatically mints a fresh 52-bit CSPRNG replicaId for bob2's future edits!
+            const cloned = SyncClient.load(clients.bob1.save(), { roomId: noteId });
+            assert.notEqual(cloned.getReplicaId(), clients.bob1.getReplicaId());
+            clients.bob2 = cloned;
             return;
           }
 
@@ -406,9 +415,17 @@ try {
                 ServerRoomMessage,
                 { type: "rejected" }
               >;
-              clients[s].onRejected(rej);
-              // Matches App.tsx: close socket on rejection so next connect gets a fresh replicaId
-              closeSession(s);
+              const rb = clients[s].onRejected(rej);
+              assert.equal(rb.ignored, false);
+              // Matches App.tsx: send resyncHello on the SAME open socket and await welcome!
+              ws.send(rb.resyncHello);
+              const resyncWelcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
+                ServerRoomMessage,
+                { type: "welcome" }
+              >;
+              const w2 = clients[s].onWelcome(resyncWelcome);
+              assert.equal(w2.mismatch, null);
+              assert.equal(w2.opsToSend.length, 0);
             } else {
               await awaitAckAndBroadcasts(s);
             }
@@ -434,14 +451,18 @@ try {
             );
             assert.equal(res.status, 200);
             serverRoleForBob = "none";
-            // Only currently connected Bob tabs receive `{ type: "rejected", myRole: null }`!
+            // Only currently connected Bob tabs receive `{ type: "revoked" }`!
             // Offline Bob tabs keep their local state (exact real App.tsx behavior!).
             for (const tab of ["bob1", "bob2"] as const) {
               if (sockets[tab]) {
-                const rej = (await sockets[tab]!.nextWhere(
-                  (m) => m.type === "rejected",
-                )) as Extract<ServerRoomMessage, { type: "rejected" }>;
-                clients[tab].onRejected(rej);
+                const rev = (await sockets[tab]!.nextWhere(
+                  (m) => m.type === "revoked",
+                )) as Extract<ServerRoomMessage, { type: "revoked" }>;
+                clients[tab].onRejected({
+                  type: "rejected",
+                  reason: rev.reason,
+                  fullOps: [],
+                });
                 closeSession(tab);
               }
             }
@@ -461,11 +482,15 @@ try {
           const serverDoc = new FugueDoc(1);
           serverDoc.applyRemoteOps(serverData.ops);
 
+          // Unique 52-bit CSPRNG replica IDs across all 3 SyncClient instances!
+          const repIds = new Set(SESSIONS.map((s) => clients[s].getReplicaId()));
+          assert.equal(repIds.size, SESSIONS.length, "SyncClient instances must have unique replica IDs");
+
           // Catch any doubled text (e.g. "XX" / "ABYXYX") that set comparison would hide!
-          assertNoDuplicateChars(serverData.text, "server");
+          assertNoDuplicateChars(serverData.text, "server", traceLog);
           for (const s of SESSIONS) {
             if (clients[s].isConnected()) {
-              assertNoDuplicateChars(clients[s].getText(), s);
+              assertNoDuplicateChars(clients[s].getText(), s, traceLog);
             }
           }
 
@@ -496,11 +521,6 @@ try {
               bob1: clients.bob1.isConnected(),
               bob2: clients.bob2.isConnected(),
             },
-            replicaId: {
-              alice: clients.alice.getAssignedReplicaId() ?? 0,
-              bob1: clients.bob1.getAssignedReplicaId() ?? 0,
-              bob2: clients.bob2.getAssignedReplicaId() ?? 0,
-            },
             peerOps,
           };
         },
@@ -508,7 +528,6 @@ try {
     },
     extractSpecState(decoded: Record<string, unknown>) {
       const connected = getVar(decoded, "connected");
-      const replicaId = getVar(decoded, "replicaId");
       const peerOps = getVar(decoded, "peerOps");
       return {
         serverOps: toSortedArray(getVar(decoded, "serverOps")),
@@ -517,11 +536,6 @@ try {
           alice: Boolean(mapGet<boolean>(connected, "alice")),
           bob1: Boolean(mapGet<boolean>(connected, "bob1")),
           bob2: Boolean(mapGet<boolean>(connected, "bob2")),
-        },
-        replicaId: {
-          alice: Number(mapGet(replicaId, "alice")),
-          bob1: Number(mapGet(replicaId, "bob1")),
-          bob2: Number(mapGet(replicaId, "bob2")),
         },
         peerOps: {
           alice: toSortedArray(mapGet(peerOps, "alice")),
@@ -534,7 +548,7 @@ try {
 
   closeAllInboxes();
   console.log(
-    `Chorus real-DO + real-RoomClient MBT passed: ${result.tracesReplayed} traces / ${result.totalSteps} steps!`,
+    `Chorus real-DO + real-SyncClient MBT passed: ${result.tracesReplayed} traces / ${result.totalSteps} steps!`,
   );
   console.log("Action coverage:", result.actionCounts);
 } finally {
