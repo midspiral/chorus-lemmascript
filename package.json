@@ -13,8 +13,9 @@
     "typecheck": "tsc --noEmit",
     "quint:check": "node scripts/quint-check.mjs",
     "test": "npm run build && tsx --test test/*.test.ts",
+    "test:browser": "npm run build && tsx test/browser.spec.mjs",
     "test:mbt": "npm run build && tsx test/mbt.ts",
-    "verify:all": "npm test && npm run quint:check && npm run test:mbt"
+    "verify:all": "npm test && npm run test:browser && npm run quint:check && npm run test:mbt"
   },
   "dependencies": {
     "fugue-lemmascript": "github:midspiral/fugue-lemmascript#main",
@@ -29,6 +30,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
     "miniflare": "5.20261127.1-beta",
+    "playwright-core": "^1.66.1",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vite": "8.4.0",

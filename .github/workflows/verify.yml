@@ -28,6 +28,7 @@ jobs:
       - run: npm ci && npm run build
         working-directory: .tooling/lemmascript-quint
       - run: npm install --global @informalsystems/quint@0.32.0
+      - run: npx playwright-core install --with-deps chromium
       - run: npm run verify:all
         env:
           LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint

@@ -63,13 +63,24 @@ zero mock servers or unused build-time proofs:
 
 ## Scope
 
-- **Note size cap (`12,000` CRDT nodes):** `NoteRoom` persists ops in individual
-  SQLite `fugue_batches` rows (no single-key KV cliff and no `AUTOINCREMENT`
-  overhead) and caps new inserts at 12,000 CRDT nodes (deletes remain allowed) to
-  keep browser `sessionStorage` snapshots and rejection resync payloads fast and
-  well within per-origin quotas. `SyncClient` automatically splits large pastes
-  and offline batches into 1,000-op chunks and preserves visible rejected text in
-  document order for one-click copy.
+- **Note size cap (`12,000` CRDT nodes) & replacement protection:** `NoteRoom`
+  persists ops in individual SQLite `fugue_batches` rows (no single-key KV cliff
+  and no `AUTOINCREMENT` overhead) and caps new inserts at 12,000 CRDT nodes
+  (deletes remain allowed). Replacements up to `maxOpsPerMessage` (`4,000` ops)
+  are kept in a single atomic message (live and on reconnect) with deterministic
+  `maxNodes` preflight on the client so over-capacity replacements never commit
+  only their destructive deletions. Oversized replacements (`> 4,000` ops) emit
+  inserts before deletes with ack-paced sequential chunks, which prevents
+  destructive deletes on capacity rejection (though without multi-message server
+  transactions, a permission revocation between an insert chunk and a delete
+  chunk can still leave both old and new text intact).
+- **Selection-aware editing & revocation recovery:** `<textarea>` edits capture
+  native `beforeinput` selection + `inputType` and delegate to `fugue-lemmascript`'s
+  `planTextEdit` / `SyncClient.applyTextEdit` so typing or deleting among
+  identical neighboring characters preserves Fugue's non-interleaving guarantee.
+  Unacknowledged drafts on access revocation are stored separately from the
+  active note selection (without retaining the revoked note body) so sidebar
+  updates never drop the recovery banner.
 - **Offline persistence & cloned tabs:** Unsynced offline edits persist across
   same-tab reloads in `sessionStorage` without persisting `replicaId`. Cloned
   tabs keep the copied offline draft with its original immutable `(replica, counter)`

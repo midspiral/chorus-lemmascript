@@ -2,11 +2,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { flushSync } from "react-dom";
 import {
   parseServerMessage,
+  planTextEdit,
   SyncClient,
   type CursorAnchor,
   type FugueOp,
   type SyncRejectedMessage,
   type SyncWelcomeMessage,
+  type TextEditHint,
 } from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
@@ -269,6 +271,10 @@ export function App() {
   const [notice, setNotice] = useState<{ kind: "ok" | "denied"; text: string } | null>(null);
   const [rejectedDraftText, setRejectedDraftText] = useState("");
   const [rejectedDraftCopied, setRejectedDraftCopied] = useState(false);
+  const [preflightDraftText, setPreflightDraftText] = useState("");
+  const [revokedDrafts, setRevokedDrafts] = useState<
+    Array<{ id: string; noteId: string; title: string; text: string; copied?: boolean }>
+  >([]);
   const [storageWarning, setStorageWarning] = useState(false);
 
   // Active FugueDoc state
@@ -282,16 +288,100 @@ export function App() {
   const roomWsRef = useRef<WebSocket | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSelectionRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null);
+  const lastSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const pendingInputHintRef = useRef<{
+    prevSelectionStart: number
+    prevSelectionEnd: number
+    inputType?: string
+  } | null>(null);
+  const compStartSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const outboundChunksRef = useRef<FugueOp[][]>([]);
+  const chunkInFlightRef = useRef(false);
+  const notesRef = useRef<NoteSummary[]>([]);
+  const selectedIdRef = useRef<string | null>(null);
   const editingTitleIdRef = useRef<string | null>(null);
   const renameTimerRef = useRef<number | null>(null);
   const storageWarningDismissedRef = useRef(false);
   const composingRef = useRef(false);
   const deferredRemoteRef = useRef<Array<() => void>>([]);
 
+  notesRef.current = notes;
+  selectedIdRef.current = selectedId;
+
   const storageKey = useCallback(
     (noteId: string) => `chorus_sync_v5_${noteId}_${email ?? ""}`,
     [email],
   );
+
+  const revokedDraftsKey = useCallback(
+    (userEmail: string) => `chorus_revoked_drafts_v1_${userEmail}`,
+    [],
+  );
+
+  const persistRevokedDrafts = useCallback(
+    (
+      userEmail: string,
+      list: Array<{ id: string; noteId: string; title: string; text: string; copied?: boolean }>,
+    ) => {
+      try {
+        const clean = list.map(({ id, noteId, title, text }) => ({ id, noteId, title, text }));
+        if (clean.length === 0) sessionStorage.removeItem(revokedDraftsKey(userEmail));
+        else sessionStorage.setItem(revokedDraftsKey(userEmail), JSON.stringify(clean));
+      } catch {
+        // ignore quota errors
+      }
+    },
+    [revokedDraftsKey],
+  );
+
+  const recordRevokedDraft = useCallback(
+    (noteId: string, text: string, titleHint?: string) => {
+      if (!email || text.length === 0) return;
+      const title =
+        titleHint ?? notesRef.current.find((n) => n.id === noteId)?.title ?? "Untitled";
+      setRevokedDrafts((prev) => {
+        if (prev.some((d) => d.noteId === noteId && d.text === text)) return prev;
+        const next = [
+          ...prev.filter((d) => d.noteId !== noteId),
+          { id: `${noteId}:${Date.now()}`, noteId, title, text, copied: false },
+        ];
+        persistRevokedDrafts(email, next);
+        return next;
+      });
+    },
+    [email, persistRevokedDrafts],
+  );
+
+  // Restore any un-dismissed revoked-note author drafts for the signed-in user
+  useEffect(() => {
+    if (!email) {
+      setRevokedDrafts([]);
+      return;
+    }
+    try {
+      const raw = sessionStorage.getItem(revokedDraftsKey(email));
+      if (!raw) {
+        setRevokedDrafts([]);
+        return;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter(
+          (item): item is { id: string; noteId: string; title: string; text: string } =>
+            Boolean(item) &&
+            typeof item === "object" &&
+            typeof (item as Record<string, unknown>).id === "string" &&
+            typeof (item as Record<string, unknown>).noteId === "string" &&
+            typeof (item as Record<string, unknown>).title === "string" &&
+            typeof (item as Record<string, unknown>).text === "string" &&
+            ((item as Record<string, unknown>).text as string).length > 0,
+        );
+        setRevokedDrafts(valid.map((d) => ({ ...d, copied: false })));
+      }
+    } catch {
+      setRevokedDrafts([]);
+    }
+  }, [email, revokedDraftsKey]);
 
   const persistLocalClient = useCallback(
     (noteId: string, rc: SyncClient) => {
@@ -369,9 +459,29 @@ export function App() {
     if (!pending || !el || !rc || document.activeElement !== el) return;
     pendingSelectionRef.current = null;
     const nextStart = rc.offsetToUtf16(rc.resolveAnchor(pending.start));
-    const nextEnd = rc.offsetToUtf16(rc.resolveAnchor(pending.end));
-    el.setSelectionRange(nextStart, Math.max(nextStart, nextEnd));
+    const nextEnd = Math.max(nextStart, rc.offsetToUtf16(rc.resolveAnchor(pending.end)));
+    el.setSelectionRange(nextStart, nextEnd);
+    lastSelectionRef.current = { start: nextStart, end: nextEnd };
   }, [docText]);
+
+  // Native `beforeinput` listener captures exact pre-edit selection & inputType for ALL browser edits
+  // (including Backspace / Delete, which React's synthetic `onBeforeInput` does not fire for).
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || previewMode || !selectedId) return;
+    const onNativeBeforeInput = (ev: InputEvent) => {
+      if (composingRef.current) return;
+      pendingInputHintRef.current = {
+        prevSelectionStart: el.selectionStart,
+        prevSelectionEnd: el.selectionEnd,
+        inputType: typeof ev.inputType === "string" ? ev.inputType : undefined,
+      };
+    };
+    el.addEventListener("beforeinput", onNativeBeforeInput);
+    return () => {
+      el.removeEventListener("beforeinput", onNativeBeforeInput);
+    };
+  }, [previewMode, selectedId]);
 
   // ── Live UserIndex WebSocket (Zero-polling sidebar!) ──────────────────────
   useEffect(() => {
@@ -387,6 +497,45 @@ export function App() {
     let retryTimer: number | null = null;
 
     const applyIncomingNotes = (list: NoteSummary[]) => {
+      // If the currently selected note vanished from the sidebar (revoked or deleted) BEFORE
+      // the NoteRoom WS delivered `{ type: "revoked" }`, rescue ONLY the author's unacked draft
+      // into `revokedDrafts` and clear the revoked note's stored snapshot immediately!
+      const curSelected = selectedIdRef.current;
+      if (
+        curSelected &&
+        notesRef.current.some((n) => n.id === curSelected) &&
+        !list.some((n) => n.id === curSelected)
+      ) {
+        const lostNote = notesRef.current.find((n) => n.id === curSelected);
+        let rc =
+          clientRef.current && clientRef.current.getRoomId() === curSelected
+            ? clientRef.current
+            : null;
+        if (!rc) {
+          try {
+            const saved = sessionStorage.getItem(storageKey(curSelected));
+            if (saved) rc = SyncClient.load(saved, { roomId: curSelected });
+          } catch {
+            rc = null;
+          }
+        }
+        if (rc && (rc.hasUnsyncedOps() || rc.getRejectedRecoveryText().length > 0)) {
+          const rb = rc.onRejected({
+            type: "rejected",
+            reason: "Your access to this note ended.",
+            fullOps: [],
+          });
+          if (rb.cumulativeRejectedText.length > 0) {
+            recordRevokedDraft(curSelected, rb.cumulativeRejectedText, lostNote?.title);
+          }
+        }
+        try {
+          sessionStorage.removeItem(storageKey(curSelected));
+        } catch {
+          // ignore
+        }
+      }
+
       setNotes((prev) =>
         list.map((item) => {
           if (item.id === editingTitleIdRef.current) {
@@ -435,15 +584,18 @@ export function App() {
       if (retryTimer) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [email]);
+  }, [email, recordRevokedDraft, storageKey]);
 
   // ── Load local SyncClient snapshot synchronously before paint (no Web Locks needed!) ──
   useLayoutEffect(() => {
     setPeers([]);
     setRejectedDraftCopied(false);
+    setPreflightDraftText("");
     composingRef.current = false;
     setComposingText(null);
     deferredRemoteRef.current = [];
+    outboundChunksRef.current = [];
+    chunkInFlightRef.current = false;
 
     if (!email || !selectedId) {
       clientRef.current = null;
@@ -463,17 +615,35 @@ export function App() {
     syncUiFromClient();
   }, [email, selectedId, storageKey, syncUiFromClient]);
 
-  const sendChunks = useCallback((ws: WebSocket, chunks: FugueOp[][]) => {
-    if (chunks.length === 0 || ws.readyState !== WebSocket.OPEN) return;
-    for (const ops of chunks) {
-      const out: ClientRoomMessage = { type: "ops", ops };
-      ws.send(JSON.stringify(out));
-    }
+  const resetOutboundQueue = useCallback(() => {
+    outboundChunksRef.current = [];
+    chunkInFlightRef.current = false;
   }, []);
+
+  const pumpOutboundQueue = useCallback((ws: WebSocket | null) => {
+    if (chunkInFlightRef.current || outboundChunksRef.current.length === 0) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const next = outboundChunksRef.current.shift()!;
+    chunkInFlightRef.current = true;
+    const out: ClientRoomMessage = { type: "ops", ops: next };
+    ws.send(JSON.stringify(out));
+  }, []);
+
+  const enqueueChunks = useCallback(
+    (ws: WebSocket | null, chunks: FugueOp[][]) => {
+      if (chunks.length === 0) return;
+      for (const ops of chunks) {
+        if (ops.length > 0) outboundChunksRef.current.push(ops);
+      }
+      pumpOutboundQueue(ws);
+    },
+    [pumpOutboundQueue],
+  );
 
   // ── Live NoteRoom WebSocket + Dotted Version Vector Delta Sync ────────────
   useEffect(() => {
     if (!email || !selectedId || !online) {
+      resetOutboundQueue();
       clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
       roomWsRef.current = null;
@@ -518,14 +688,16 @@ export function App() {
         });
         if (mismatch) {
           stopReconnect = true;
+          resetOutboundQueue();
           setWsConnected(false);
           setNotice({ kind: "denied", text: "Room identity mismatch — stopped syncing." });
           ws.close(1008, "Room mismatch");
           return;
         }
         setWsConnected(true);
+        resetOutboundQueue();
         if (chunksToSend.length > 0 && ws.readyState === WebSocket.OPEN) {
-          sendChunks(ws, chunksToSend);
+          enqueueChunks(ws, chunksToSend);
         } else {
           reconnectDelayMs = 1_000;
         }
@@ -545,6 +717,7 @@ export function App() {
         const prevText = rc.getText();
         const rb = rc.onRejected(msg);
         if (rb.ignored) return;
+        resetOutboundQueue();
         setWsConnected(false);
         setNotice({ kind: "denied", text: rb.reason });
         if (rb.rejectedText.length > 0) {
@@ -566,13 +739,14 @@ export function App() {
       const handleRevoked = (reason: string) => {
         if (closed || roomWsRef.current !== ws) return;
         stopReconnect = true;
+        resetOutboundQueue();
         setWsConnected(false);
         setNotice({ kind: "denied", text: reason });
         const rc = clientRef.current;
         if (rc) {
           const rb = rc.onRejected({ type: "rejected", reason, fullOps: [] });
-          if (rb.rejectedText.length > 0) {
-            setRejectedDraftCopied(false);
+          if (rb.cumulativeRejectedText.length > 0) {
+            recordRevokedDraft(noteId, rb.cumulativeRejectedText);
           }
           try {
             sessionStorage.removeItem(storageKey(noteId));
@@ -607,14 +781,18 @@ export function App() {
             return;
           }
           if (syncMsg.type === "ack") {
+            chunkInFlightRef.current = false;
             const rc = clientRef.current;
             if (rc) {
               const { needsResync } = rc.onAck(syncMsg.keys);
               reconnectDelayMs = 1_000;
               persistLocalClient(noteId, rc);
               if (needsResync && ws.readyState === WebSocket.OPEN) {
+                resetOutboundQueue();
                 setWsConnected(false);
                 ws.send(JSON.stringify(rc.createHelloMessage()));
+              } else {
+                pumpOutboundQueue(ws);
               }
             }
             return;
@@ -662,6 +840,7 @@ export function App() {
 
         if (chorusMsg.type === "deleted") {
           stopReconnect = true;
+          resetOutboundQueue();
           try {
             sessionStorage.removeItem(storageKey(noteId));
           } catch {
@@ -679,6 +858,7 @@ export function App() {
       ws.onclose = (ev) => {
         if (roomWsRef.current === ws) {
           roomWsRef.current = null;
+          resetOutboundQueue();
           setWsConnected(false);
           clientRef.current?.onDisconnect();
         }
@@ -695,6 +875,7 @@ export function App() {
     return () => {
       closed = true;
       deferredRemoteRef.current = [];
+      resetOutboundQueue();
       if (retryTimer) window.clearTimeout(retryTimer);
       clientRef.current?.onDisconnect();
       roomWsRef.current?.close();
@@ -703,11 +884,14 @@ export function App() {
     };
   }, [
     email,
+    enqueueChunks,
     online,
     persistLocalClient,
+    pumpOutboundQueue,
+    recordRevokedDraft,
+    resetOutboundQueue,
     runWithAnchoredCaret,
     selectedId,
-    sendChunks,
     storageKey,
     syncUiFromClient,
   ]);
@@ -730,8 +914,48 @@ export function App() {
     syncUiFromClient();
     const ws = roomWsRef.current;
     if (online && chunks.length > 0 && ws && ws.readyState === WebSocket.OPEN) {
-      sendChunks(ws, chunks);
+      enqueueChunks(ws, chunks);
     }
+  };
+
+  /**
+   * Selection-aware local text edit with deterministic `maxNodes` preflight:
+   * prevents an over-capacity replacement from deleting selected text or wiping undo
+   * when we already know the server cap cannot fit the inserted characters.
+   */
+  const applyLocalEditorChange = (nextText: string, hint?: TextEditHint) => {
+    const rc = clientRef.current;
+    if (!rc) return;
+    const prevText = rc.getText();
+    if (prevText === nextText) return;
+
+    const plan = planTextEdit(prevText, nextText, hint);
+    if (plan && plan.insertText.length > 0 && online && rc.isConnected()) {
+      const insertCount = Array.from(plan.insertText).length;
+      const effectiveMaxNodes = rc.getServerMaxNodes() ?? MAX_DOC_NODES;
+      if (rc.getNodeCount() + insertCount > effectiveMaxNodes) {
+        setNotice({
+          kind: "denied",
+          text: `document size limit (${effectiveMaxNodes} nodes) exceeded`,
+        });
+        setPreflightDraftText((prev) => prev + plan.insertText);
+        setRejectedDraftCopied(false);
+        // Restore textarea to the untouched document text and pre-edit selection
+        const el = textareaRef.current;
+        if (el) {
+          const restoreStart = plan.utf16Start;
+          const restoreEnd = plan.utf16End;
+          el.value = prevText;
+          el.setSelectionRange(restoreStart, restoreEnd);
+          lastSelectionRef.current = { start: restoreStart, end: restoreEnd };
+        }
+        return;
+      }
+    }
+
+    const { chunks } = rc.applyTextEdit(nextText, hint);
+    flushLocalResult(chunks);
+    sendCursorAnchor();
   };
 
   const runLocalUndoRedo = (kind: "undo" | "redo", focusTextarea = false) => {
@@ -1012,9 +1236,11 @@ export function App() {
                     sessionStorage.removeItem(k);
                   }
                 }
+                sessionStorage.removeItem(revokedDraftsKey(email));
               } catch {
                 // ignore
               }
+              setRevokedDrafts([]);
               setEmail(null);
               setNotes([]);
               setSelectedId(null);
@@ -1150,15 +1376,58 @@ export function App() {
               </div>
             )}
 
-            {rejectedDraftText && (
-              <div className="inline-banner denied">
-                <span>Your unsaved draft was preserved locally before rollback.</span>
+            {revokedDrafts.map((draft) => (
+              <div
+                key={draft.id}
+                className="inline-banner denied"
+                data-testid="revoked-draft-banner"
+              >
+                <span>
+                  Unsaved draft from &ldquo;{draft.title || "Untitled"}&rdquo; was preserved after
+                  access ended.
+                </span>
                 <div className="header-group">
                   <button
                     className="ghost-text-btn"
                     onClick={async () => {
                       try {
-                        await navigator.clipboard.writeText(rejectedDraftText);
+                        await navigator.clipboard.writeText(draft.text);
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                      setRevokedDrafts((prev) =>
+                        prev.map((d) => (d.id === draft.id ? { ...d, copied: true } : d)),
+                      );
+                    }}
+                  >
+                    {draft.copied ? "Copied!" : "Copy unsaved text"}
+                  </button>
+                  <button
+                    className="ghost-text-btn"
+                    onClick={() => {
+                      setRevokedDrafts((prev) => {
+                        const next = prev.filter((d) => d.id !== draft.id);
+                        if (email) persistRevokedDrafts(email, next);
+                        return next;
+                      });
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {(rejectedDraftText || preflightDraftText) && (
+              <div className="inline-banner denied" data-testid="rejected-draft-banner">
+                <span>Your unsaved draft was preserved locally before rollback.</span>
+                <div className="header-group">
+                  <button
+                    className="ghost-text-btn"
+                    onClick={async () => {
+                      const combined = rejectedDraftText + preflightDraftText;
+                      try {
+                        await navigator.clipboard.writeText(combined);
                         setRejectedDraftCopied(true);
                       } catch {
                         // ignore clipboard errors
@@ -1176,6 +1445,7 @@ export function App() {
                         if (selectedId) persistLocalClient(selectedId, rc);
                       }
                       setRejectedDraftText("");
+                      setPreflightDraftText("");
                       setRejectedDraftCopied(false);
                     }}
                   >
@@ -1233,27 +1503,74 @@ export function App() {
                     value={composingText ?? docText}
                     readOnly={isViewer && online}
                     placeholder={isViewer ? "View-only note." : "Start writing…"}
-                    onSelect={sendCursorAnchor}
-                    onKeyUp={sendCursorAnchor}
-                    onClick={sendCursorAnchor}
+                    onSelect={(e) => {
+                      lastSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
+                      sendCursorAnchor();
+                    }}
+                    onKeyUp={(e) => {
+                      lastSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
+                      sendCursorAnchor();
+                    }}
+                    onClick={(e) => {
+                      lastSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
+                      sendCursorAnchor();
+                    }}
+                    onFocus={(e) => {
+                      lastSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
+                    }}
                     onCompositionStart={(e) => {
                       composingRef.current = true;
+                      compStartSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
+                      pendingInputHintRef.current = null;
                       setComposingText(e.currentTarget.value);
                     }}
                     onCompositionEnd={(e) => {
                       composingRef.current = false;
-                      const finalValue = e.currentTarget.value;
+                      const el = e.currentTarget;
+                      const finalValue = el.value;
+                      const compSel = compStartSelectionRef.current;
+                      compStartSelectionRef.current = null;
                       setComposingText(null);
                       pendingSelectionRef.current = null;
-                      if (clientRef.current) {
-                        const { chunks } = clientRef.current.applyLocalText(finalValue);
-                        flushLocalResult(chunks);
-                        sendCursorAnchor();
-                      }
+                      applyLocalEditorChange(
+                        finalValue,
+                        compSel
+                          ? {
+                              prevSelectionStart: compSel.start,
+                              prevSelectionEnd: compSel.end,
+                              inputType: "insertFromComposition",
+                              nextSelectionStart: el.selectionStart,
+                              nextSelectionEnd: el.selectionEnd,
+                            }
+                          : undefined,
+                      );
+                      lastSelectionRef.current = {
+                        start: el.selectionStart,
+                        end: el.selectionEnd,
+                      };
                       const queued = deferredRemoteRef.current.splice(0);
                       for (const fn of queued) fn();
                     }}
                     onKeyDown={(e) => {
+                      lastSelectionRef.current = {
+                        start: e.currentTarget.selectionStart,
+                        end: e.currentTarget.selectionEnd,
+                      };
                       if (isViewer && online) return;
                       const mod = e.metaKey || e.ctrlKey;
                       if (!mod) return;
@@ -1272,10 +1589,22 @@ export function App() {
                         return;
                       }
                       pendingSelectionRef.current = null;
-                      if (!clientRef.current) return;
-                      const { chunks } = clientRef.current.applyLocalText(e.target.value);
-                      flushLocalResult(chunks);
-                      sendCursorAnchor();
+                      const el = e.target;
+                      const captured = pendingInputHintRef.current;
+                      pendingInputHintRef.current = null;
+                      const prevSel = captured ?? {
+                        prevSelectionStart: lastSelectionRef.current.start,
+                        prevSelectionEnd: lastSelectionRef.current.end,
+                      };
+                      applyLocalEditorChange(el.value, {
+                        ...prevSel,
+                        nextSelectionStart: el.selectionStart,
+                        nextSelectionEnd: el.selectionEnd,
+                      });
+                      lastSelectionRef.current = {
+                        start: el.selectionStart,
+                        end: el.selectionEnd,
+                      };
                     }}
                   />
                 )}

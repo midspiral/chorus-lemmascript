@@ -29,7 +29,8 @@ export interface Env extends StytchConfig, ResendConfig {
   DEV_AUTH?: string;
 }
 
-const MAX_BYTES = 512_000;
+// Leaves headroom for a full 4,000-op atomic replacement (~480 KB JSON) under Cloudflare's 32 MiB WS limit
+const MAX_BYTES = 1_000_000;
 const OTP_TTL_SECONDS = 10 * 60;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_FAILED_PER_EMAIL = 10; // across ALL challenges for an email / 10 min

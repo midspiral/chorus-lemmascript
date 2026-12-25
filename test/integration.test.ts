@@ -964,13 +964,36 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     assert.equal(capRb.rejectedText, "y");
     assert.equal(capClient.getRejectedRecoveryText(), "y");
 
-    // Resync on the SAME open socket and DELETE 10 characters at 12,000 nodes -> MUST SUCCEED!
+    // Resync on the SAME open socket
     capWs.send(capRb.resyncHello);
     const capResyncW = (await capWs.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
     assert.equal(capClient.onWelcome(capResyncW).mismatch, null);
+
+    // P1 #3: At 12,000-node cap, replacing 1,000 chars with "B" stays in ONE atomic message (1,001 <= 4,000)!
+    // Server rejects atomically -> ALL 11,999 chars survive & recovery holds "B"!
+    capClient.clearRejectedRecoveryText();
+    const repAtCap = capClient.replace(0, 1_000, "B");
+    assert.equal(repAtCap.chunks.length, 1, "1,001-op replacement must stay in one atomic message!");
+    capWs.send({ type: "ops", ops: repAtCap.chunks[0] });
+    const repCapRej = (await capWs.nextWhere((m) => m.type === "rejected")) as Extract<
+      ServerRoomMessage,
+      { type: "rejected" }
+    >;
+    assert.equal(repCapRej.reason, "document size limit (12000 nodes) exceeded");
+    const repCapRb = capClient.onRejected(repCapRej);
+    assert.equal(repCapRb.rejectedText, "B");
+    assert.equal(capClient.getText().length, 11_999);
+    capWs.send(repCapRb.resyncHello);
+    const capResyncW2 = (await capWs.nextWhere((m) => m.type === "welcome")) as Extract<
+      ServerRoomMessage,
+      { type: "welcome" }
+    >;
+    assert.equal(capClient.onWelcome(capResyncW2).mismatch, null);
+
+    // Now DELETE 10 characters at 12,000 nodes -> MUST SUCCEED!
     const { opsToSend: delAtCapOps } = capClient.delete(0, 10);
     await sendAndAck(capWs, capClient, delAtCapOps);
     assert.equal(capClient.getText().length, 11989);
@@ -1013,7 +1036,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     )) as Extract<ServerRoomMessage, { type: "rejected" }>;
     assert.equal(postRestartSpoofRej.reason, "replica ownership mismatch");
 
-    // 12. Multi-chunk viewer rejection recovery (2,500 chars) + live access revocation (1008)!
+    // 12. Multi-chunk viewer rejection recovery (4,500 chars > 4,000 maxOpsPerMessage) + live access revocation (1008)!
     const revNoteRes = await api(aliceJar, "/api/notes", {
       method: "POST",
       body: JSON.stringify({ title: "Viewer & Revoke Note" }),
@@ -1024,38 +1047,36 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
       body: JSON.stringify({ email: "bob@example.com", role: "editor" }),
     });
     const bobRevClient = new SyncClient({ roomId: revNote.id });
-    // Bob types 2,500 chars offline (including a delete!) before being downgraded to viewer
-    bobRevClient.insert(0, "a".repeat(1200) + "DELETE_ME" + "b".repeat(1300));
-    bobRevClient.delete(1200, 9); // visible unacked text is 1200 'a' + 1300 'b' (2,500 chars)
+    // Bob types 4,500 chars offline (including a delete!) before being downgraded to viewer
+    bobRevClient.insert(0, "a".repeat(2200) + "DELETE_ME" + "b".repeat(2300));
+    bobRevClient.delete(2200, 9); // visible unacked text is 2200 'a' + 2300 'b' (4,500 chars)
     await api(aliceJar, `/api/notes/${revNote.id}/members`, {
       method: "POST",
       body: JSON.stringify({ email: "bob@example.com", role: "viewer" }),
     });
     const bobRevWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${revNote.id}/ws`);
     const { chunks: viewerChunks } = await handshake(bobRevWs, bobRevClient);
-    assert.equal(viewerChunks.length, 3);
+    assert.equal(viewerChunks.length, 5);
     for (const c of viewerChunks) {
       bobRevWs.send({ type: "ops", ops: c });
     }
-    const rej1 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
-      ServerRoomMessage,
-      { type: "rejected" }
-    >;
-    const rej2 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
-      ServerRoomMessage,
-      { type: "rejected" }
-    >;
-    const rej3 = (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
-      ServerRoomMessage,
-      { type: "rejected" }
-    >;
-    const rb1 = bobRevClient.onRejected(rej1);
+    const rejects: Array<Extract<ServerRoomMessage, { type: "rejected" }>> = [];
+    for (let i = 0; i < viewerChunks.length; i++) {
+      rejects.push(
+        (await bobRevWs.nextWhere((m) => m.type === "rejected")) as Extract<
+          ServerRoomMessage,
+          { type: "rejected" }
+        >,
+      );
+    }
+    const rb1 = bobRevClient.onRejected(rejects[0]);
     assert.equal(rb1.ignored, false);
-    assert.equal(rb1.rejectedText, "a".repeat(1200) + "b".repeat(1300));
+    assert.equal(rb1.rejectedText, "a".repeat(2200) + "b".repeat(2300));
     // Subsequent chunk rejections MUST be ignored without clobbering recovery text!
-    assert.equal(bobRevClient.onRejected(rej2).ignored, true);
-    assert.equal(bobRevClient.onRejected(rej3).ignored, true);
-    assert.equal(bobRevClient.getRejectedRecoveryText(), "a".repeat(1200) + "b".repeat(1300));
+    for (let i = 1; i < rejects.length; i++) {
+      assert.equal(bobRevClient.onRejected(rejects[i]).ignored, true);
+    }
+    assert.equal(bobRevClient.getRejectedRecoveryText(), "a".repeat(2200) + "b".repeat(2300));
     // Resync on same socket succeeds
     bobRevWs.send(rb1.resyncHello);
     const revResyncW = (await bobRevWs.nextWhere((m) => m.type === "welcome")) as Extract<

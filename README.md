@@ -28,7 +28,8 @@ npm run deploy
 ```sh
 npm run build         # TypeScript check + Cloudflare Worker & SPA bundle
 npm test              # Real Worker + SQLite Durable Object + WebSocket tests (Miniflare)
+npm run test:browser  # Real headless Chromium Playwright tests against live Miniflare DOs
 npm run quint:check   # Quint typecheck + 4 scenarios + 1,000-trace witness simulation
 npm run test:mbt      # Replay Quint traces directly against real Miniflare NoteRoom DO + SyncClient
-npm run verify:all    # Run all tests, Quint checks, and live-DO MBT
+npm run verify:all    # Run all tests, browser tests, Quint checks, and live-DO MBT
 ```
