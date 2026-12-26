@@ -18,7 +18,7 @@
     "verify:all": "npm test && npm run test:browser && npm run quint:check && npm run test:mbt"
   },
   "dependencies": {
-    "fugue-lemmascript": "github:midspiral/fugue-lemmascript#rle",
+    "fugue-lemmascript": "github:midspiral/fugue-lemmascript#v0.3.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
