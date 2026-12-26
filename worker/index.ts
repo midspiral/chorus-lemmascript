@@ -1,12 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  chunkOps,
-  FugueDoc,
+  encodePackedLog,
   parseCursorAnchor,
-  parseFugueOps,
+  parsePackedLog,
   SyncRoom,
   type CursorAnchor,
-  type FugueOp,
+  type PackedOp,
 } from "fugue-lemmascript";
 import {
   colorForEmail,
@@ -636,21 +635,19 @@ export class NoteRoom extends DurableObject<Env> {
           try {
             this.ensureSchema();
             const savedMeta = await this.ctx.storage.get<NoteMeta>("meta");
-            const savedLegacyDoc = await this.ctx.storage.get<string>("doc");
             if (savedMeta) {
               this.meta = savedMeta;
               if (!savedMeta.deleted) {
-                const batches: FugueOp[][] = [];
+                const batches: PackedOp[][] = [];
                 const batchRows = this.ctx.storage.sql
-                  .exec("SELECT ops_json FROM fugue_batches ORDER BY seq ASC")
+                  .exec("SELECT ops_json FROM fugue_packed_batches_v3 ORDER BY seq ASC")
                   .toArray();
                 for (const row of batchRows) {
-                  const parsed = parseFugueOps(JSON.parse(String(row.ops_json)), {
+                  const parsed = parsePackedLog(JSON.parse(String(row.ops_json)), {
                     maxOps: 500_000,
-                    allowLegacySurrogate: true,
                   });
                   if (!parsed) {
-                    throw new Error("Corrupt fugue_batches row in SQLite storage");
+                    throw new Error("Corrupt fugue_packed_batches_v3 row in SQLite storage");
                   }
                   if (parsed.length > 0) batches.push(parsed);
                 }
@@ -662,63 +659,13 @@ export class NoteRoom extends DurableObject<Env> {
                   String(r.owner_email),
                 ]);
 
-                if (savedLegacyDoc !== undefined) {
-                  if (typeof savedLegacyDoc !== "string") {
-                    throw new Error("Corrupt legacy KV note snapshot");
-                  }
-                  const legacyDoc = FugueDoc.load(savedLegacyDoc, 1);
-                  if (legacyDoc.pendingCount > 0) {
-                    throw new Error(
-                      `Legacy note snapshot has ${legacyDoc.pendingCount} unresolved pending operation(s)`,
-                    );
-                  }
-                  const legacyOps = parseFugueOps(legacyDoc.getOpLog(), {
-                    maxOps: 500_000,
-                    allowLegacySurrogate: true,
-                  });
-                  if (!legacyOps) throw new Error("Corrupt operation in legacy note snapshot");
-                  let opsToWrite: FugueOp[] = [];
-                  if (batches.length === 0) {
-                    opsToWrite = legacyOps;
-                  } else if (legacyOps.length > 0) {
-                    // Recovery if a previous migration committed SQLite rows but crashed before deleting "doc"
-                    const existingRoom = this.createSyncRoom(savedMeta.id, batches, owners);
-                    // Check shared insert IDs before discarding the KV copy.
-                    const checked = existingRoom.getDoc().applyBatchChecked(legacyOps);
-                    if (!checked.ok) throw new Error("Legacy note conflicts with stored operations");
-                    opsToWrite = checked.applied;
-                  }
-
-                  const candidateBatches = opsToWrite.length > 0 ? [...batches, opsToWrite] : batches;
-                  const migratedRoom = this.createSyncRoom(savedMeta.id, candidateBatches, owners);
-                  if (migratedRoom.getDoc().pendingCount > 0) {
-                    throw new Error(
-                      `Migrated note left ${migratedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
-                    );
-                  }
-
-                  if (opsToWrite.length > 0) {
-                    const chunks = chunkOps(opsToWrite, 2_000);
-                    this.ctx.storage.transactionSync(() => {
-                      for (const chunk of chunks) {
-                        this.ctx.storage.sql.exec(
-                          "INSERT INTO fugue_batches (ops_json) VALUES (?)",
-                          JSON.stringify(chunk),
-                        );
-                      }
-                    });
-                  }
-                  await this.ctx.storage.delete("doc");
-                  this.room = migratedRoom;
-                } else {
-                  const loadedRoom = this.createSyncRoom(savedMeta.id, batches, owners);
-                  if (loadedRoom.getDoc().pendingCount > 0) {
-                    throw new Error(
-                      `Stored note batches left ${loadedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
-                    );
-                  }
-                  this.room = loadedRoom;
+                const loadedRoom = this.createSyncRoom(savedMeta.id, batches, owners);
+                if (loadedRoom.getDoc().pendingCount > 0) {
+                  throw new Error(
+                    `Stored note batches left ${loadedRoom.getDoc().pendingCount} unresolved pending operation(s)`,
+                  );
                 }
+                this.room = loadedRoom;
 
                 // Re-register any open hibernated WebSockets on DO wakeup
                 for (const ws of this.ctx.getWebSockets()) {
@@ -756,7 +703,7 @@ export class NoteRoom extends DurableObject<Env> {
 
   private ensureSchema() {
     this.ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS fugue_batches (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS fugue_packed_batches_v3 (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)",
     );
     this.ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS replica_owners (replica_id INTEGER PRIMARY KEY, owner_email TEXT NOT NULL)",
@@ -765,10 +712,10 @@ export class NoteRoom extends DurableObject<Env> {
 
   private createSyncRoom(
     roomId: string,
-    batches: FugueOp[][] = [],
+    batches: PackedOp[][] = [],
     owners: Array<[number, string]> = [],
   ): SyncRoom<SessionMeta> {
-    return SyncRoom.fromOpBatches<SessionMeta>(batches, {
+    return SyncRoom.fromPackedBatches<SessionMeta>(batches, {
       roomId,
       maxNodes: MAX_DOC_NODES,
       maxOpsPerMessage: MAX_OPS_PER_MSG,
@@ -1019,8 +966,8 @@ export class NoteRoom extends DurableObject<Env> {
           }
           this.ctx.storage.transactionSync(() => {
             this.ctx.storage.sql.exec(
-              "INSERT INTO fugue_batches (ops_json) VALUES (?)",
-              JSON.stringify(newlyApplied),
+              "INSERT INTO fugue_packed_batches_v3 (ops_json) VALUES (?)",
+              JSON.stringify(encodePackedLog(newlyApplied)),
             );
             for (const [repId, ownerEmail] of newReplicaOwners) {
               this.ctx.storage.sql.exec(
@@ -1164,7 +1111,7 @@ export class NoteRoom extends DurableObject<Env> {
         if (this.meta && !this.meta.deleted) return;
         this.ensureSchema();
         this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec("DELETE FROM fugue_batches");
+          this.ctx.storage.sql.exec("DELETE FROM fugue_packed_batches_v3");
           this.ctx.storage.sql.exec("DELETE FROM replica_owners");
         });
         this.meta = {
@@ -1202,7 +1149,7 @@ export class NoteRoom extends DurableObject<Env> {
         note: this.summaryFor(viewerEmail),
         text: this.room.getText(),
         syncState: this.room.getDoc().getSyncState(),
-        ops: this.room.getOpLog(),
+        ops: encodePackedLog(this.room.getPackedOpLog()),
       });
     }
 
@@ -1313,10 +1260,9 @@ export class NoteRoom extends DurableObject<Env> {
         this.meta.deleted = true;
         this.meta.members = {};
         this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec("DELETE FROM fugue_batches");
+          this.ctx.storage.sql.exec("DELETE FROM fugue_packed_batches_v3");
           this.ctx.storage.sql.exec("DELETE FROM replica_owners");
         });
-        await this.ctx.storage.delete("doc");
         await this.ctx.storage.put("meta", this.meta);
         this.room = null;
       });

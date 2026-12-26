@@ -18,7 +18,7 @@
  *  10. Newly created note deleted by another client disappears cleanly from the creator's sidebar
  *  11. Full sessionStorage + 4,906-char offline draft + revocation preserves ALL 4,906 characters across sidebar switch
  *  12. Revoke -> delay 403 -> restore -> append 5 chars -> switch -> revoke again recovers ALL 11 chars once
- *  13. Pre-v5 `chorus_room_v2_*` sessionStorage reload offers one-time author-only recovery without replaying provisional IDs
+ *  13. v0.3 RLE compressed `chorus_sync_v6_*` sessionStorage snapshot keeps a 10k-char note < 15 KiB across reload
  */
 
 import assert from "node:assert/strict";
@@ -630,8 +630,8 @@ try {
     await revBanner.waitFor({ state: "visible", timeout: 5_000 });
 
     const storedAfterRevoke = await pageB.evaluate((noteId) => {
-      const raw = sessionStorage.getItem("chorus_revoked_drafts_v1_bob@example.com") ?? "";
-      const snap = sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`);
+      const raw = sessionStorage.getItem("chorus_revoked_drafts_v2_bob@example.com") ?? "";
+      const snap = sessionStorage.getItem(`chorus_sync_v6_${noteId}_bob@example.com`);
       return { raw, snap };
     }, resyncNote.id);
     assert.equal(storedAfterRevoke.snap, null, "Revoked note snapshot must be deleted from storage");
@@ -706,7 +706,7 @@ try {
       }
       return {
         dumpStr: JSON.stringify(dump),
-        snap: sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`),
+        snap: sessionStorage.getItem(`chorus_sync_v6_${noteId}_bob@example.com`),
       };
     }, switchedNote.id);
     assert.equal(storedAfterSwitchRevoke.snap, null, "Revoked note snapshot must be deleted after switch");
@@ -883,7 +883,7 @@ try {
     indexClientWs.send(JSON.stringify({ type: "notes", notes: [] }));
     await new Promise((r) => setTimeout(r, 250));
     const snapStillIntact = await pageD.evaluate(
-      (noteId) => sessionStorage.getItem(`chorus_sync_v5_${noteId}_dave@example.com`),
+      (noteId) => sessionStorage.getItem(`chorus_sync_v6_${noteId}_dave@example.com`),
       sharedNote.id,
     );
     assert.ok(snapStillIntact, "Authorized note snapshot MUST NOT be destroyed without 403/404 confirmation!");
@@ -972,15 +972,17 @@ try {
     await pageB.keyboard.type("SAVED6");
     assert.equal(await taB.inputValue(), "SAVED6");
 
-    // Fill browser sessionStorage until QuotaExceededError so further saves fail!
+    // Fill browser sessionStorage down to <16 bytes so even compact v3 snapshots fail!
     await pageB.evaluate(() => {
       let i = 0;
-      const chunk = "Q".repeat(64 * 1024);
-      while (true) {
-        try {
-          sessionStorage.setItem(`__quota_fill_${i++}`, chunk);
-        } catch {
-          break;
+      for (const size of [64 * 1024, 4096, 256, 16]) {
+        const chunk = "Q".repeat(size);
+        while (true) {
+          try {
+            sessionStorage.setItem(`__quota_fill_${i++}`, chunk);
+          } catch {
+            break;
+          }
         }
       }
     });
@@ -1150,10 +1152,10 @@ try {
     await revBanner.waitFor({ state: "visible", timeout: 10_000 });
     const recoveryResult = await pageB.evaluate((noteId) => {
       const drafts = JSON.parse(
-        sessionStorage.getItem("chorus_revoked_drafts_v1_bob@example.com") || "[]",
+        sessionStorage.getItem("chorus_revoked_drafts_v2_bob@example.com") || "[]",
       );
       return {
-        snapshot: sessionStorage.getItem(`chorus_sync_v5_${noteId}_bob@example.com`),
+        snapshot: sessionStorage.getItem(`chorus_sync_v6_${noteId}_bob@example.com`),
         texts: drafts.filter((d) => d.noteId === noteId).map((d) => d.text),
       };
     }, repeatedNote.id);
@@ -1175,81 +1177,63 @@ try {
     console.log("ok   chorus browser test 12: delayed 403 after restore preserved all 11 draft characters once");
   }
 
-  // ── Test 13 (Wave 3): Pre-v5 `chorus_room_v2_*` reload offers one-time author-only recovery without replaying provisional IDs ──
+  // ── Test 13 (R4 v0.3): Compressed `chorus_sync_v6_*` sessionStorage snapshot keeps 10k-char note < 15 KiB across reload ──
   {
-    const upgradeNote = await createAndShareNote(pageA, "Upgrade Recovery Note", null);
-    const legacyKey = `chorus_room_v2_${upgradeNote.id}_alice@example.com`;
-    const legacyPayload = JSON.stringify({
-      version: 3,
-      ownerTabId: "legacy-tab-1",
-      committedOps: [
-        {
-          tag: "insert",
-          id: { replica: 2, counter: 1 },
-          parent: { replica: 0, counter: 0 },
-          side: "right",
-          value: "S",
-        },
-        {
-          tag: "insert",
-          id: { replica: 2, counter: 2 },
-          parent: { replica: 2, counter: 1 },
-          side: "right",
-          value: "E",
-        },
-      ],
-      unsyncedOps: [
-        {
-          tag: "insert",
-          id: { replica: 999999999, counter: 1 },
-          parent: { replica: 2, counter: 2 },
-          side: "right",
-          value: "O",
-        },
-        {
-          tag: "insert",
-          id: { replica: 999999999, counter: 2 },
-          parent: { replica: 999999999, counter: 1 },
-          side: "right",
-          value: "K",
-        },
-      ],
-    });
-
-    await ctxA.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
-    await pageA.evaluate(
-      ({ k, val }) => sessionStorage.setItem(k, val),
-      { k: legacyKey, val: legacyPayload },
+    const packedNote = await createAndShareNote(pageA, "RLE Compact Note", null);
+    const taA = pageA.locator("textarea.paper-body");
+    await taA.focus();
+    const bigText = "a".repeat(10_000);
+    await pageA.keyboard.insertText(bigText);
+    await pageA.waitForFunction(
+      (len) => document.querySelector("textarea.paper-body")?.value.length === len,
+      10_000,
+      { timeout: 10_000 },
+    );
+    await pageA.waitForFunction(
+      () => document.querySelector('button[title*="Live sync connected"]') !== null,
+      undefined,
+      { timeout: 10_000 },
     );
 
-    // Reload tab onto the upgraded v5 app -> MUST recover ONLY "OK" (never "SE" committed body, never upload provisional 999999999!)
-    await pageA.reload();
-    const legacyBanner = pageA.locator('[data-testid="legacy-upgrade-draft-banner"]').first();
-    await legacyBanner.waitFor({ state: "visible", timeout: 10_000 });
-    await legacyBanner.getByRole("button", { name: "Copy unsaved text" }).click();
-    await legacyBanner.getByRole("button", { name: "Copied!" }).waitFor({
-      state: "visible",
-      timeout: 5_000,
-    });
-    const copied = await pageA.evaluate(() => navigator.clipboard.readText());
-    assert.equal(copied, "OK", "Must recover ONLY the unsynced author text from pre-v5 snapshot");
+    // Wait briefly for ack & snapshot persistence
+    await pageA.waitForFunction(
+      (noteId) => {
+        const raw = sessionStorage.getItem(`chorus_sync_v6_${noteId}_alice@example.com`);
+        if (!raw) return false;
+        try {
+          const parsed = JSON.parse(raw);
+          return (
+            parsed.version === 6 &&
+            Array.isArray(parsed.unacked?.i) &&
+            parsed.unacked.i.length === 0
+          );
+        } catch {
+          return false;
+        }
+      },
+      packedNote.id,
+      { timeout: 10_000 },
+    );
+    const savedBytes = await pageA.evaluate((noteId) => {
+      const raw = sessionStorage.getItem(`chorus_sync_v6_${noteId}_alice@example.com`) ?? "";
+      return new TextEncoder().encode(raw).length;
+    }, packedNote.id);
+    assert.ok(
+      savedBytes > 0 && savedBytes < 15 * 1024,
+      `Expected 10k-char v6 snapshot < 15 KiB, got ${savedBytes} B`,
+    );
 
-    // Old `chorus_room_v2_*` key must be deleted immediately and server note must NOT have replayed provisional ops!
-    const oldKeyAfter = await pageA.evaluate((k) => sessionStorage.getItem(k), legacyKey);
-    assert.equal(oldKeyAfter, null, "Obsolete chorus_room_v2_* key must be removed after extraction");
-    const serverState = await pageA.evaluate(async (noteId) => {
-      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`);
-      return await res.json();
-    }, upgradeNote.id);
-    assert.equal(serverState.text, "", "Legacy provisional IDs must NEVER be blindly replayed to the server");
-
-    // Dismiss clears the one-time banner permanently across reload
-    await legacyBanner.getByRole("button", { name: "Dismiss" }).click();
-    await legacyBanner.waitFor({ state: "hidden", timeout: 5_000 });
     await pageA.reload();
     await pageA.locator(".rail").waitFor({ state: "visible", timeout: 10_000 });
-    assert.equal(await pageA.locator('[data-testid="legacy-upgrade-draft-banner"]').count(), 0);
-    console.log("ok   chorus browser test 13: pre-v5 sessionStorage offered one-time author-only recovery without replaying provisional IDs");
+    await openNoteInSidebar(pageA, "RLE Compact Note");
+    await pageA.waitForFunction(
+      (len) => document.querySelector("textarea.paper-body")?.value.length === len,
+      10_000,
+      { timeout: 10_000 },
+    );
+    console.log(
+      `ok   chorus browser test 13: 10k-char note persisted in chorus_sync_v6_* (${(savedBytes / 1024).toFixed(1)} KiB) and reloaded cleanly`,
+    );
   }
 
   // ── Test 14 (Batch A #1): Markdown preview with #, #tag, #### heading never hangs tab (including live peer edit) ──

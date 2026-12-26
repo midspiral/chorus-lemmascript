@@ -1,17 +1,15 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
-  FugueDoc,
   coalesceNextWireBatch,
-  parseFugueOps,
   parseServerMessage,
   planTextEdit,
   SyncClient,
   type CursorAnchor,
-  type FugueOp,
   type SyncRejectedMessage,
   type SyncWelcomeMessage,
   type TextEditHint,
+  type WirePackedOp,
 } from "fugue-lemmascript";
 import { MarkdownPreview } from "./markdown";
 import {
@@ -56,59 +54,6 @@ function readInitialTheme(): "light" | "dark" {
 function wordCount(text: string): number {
   const t = text.trim();
   return t ? t.split(/\s+/).length : 0;
-}
-
-/**
- * One-time read-only extraction of ONLY the author's visible unsynced inserted characters
- * from a pre-v5 `chorus_room_v2_<noteId>_<email>` snapshot (`version: 3`).
- * Never replays or uploads legacy provisional IDs (`999_999_999`) and never exposes
- * committed text from a note whose access may have ended before reload.
- */
-function extractLegacyRoomDraft(raw: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const rec = parsed as Record<string, unknown>;
-  if (
-    rec.version !== 3 ||
-    !Array.isArray(rec.committedOps) ||
-    !Array.isArray(rec.unsyncedOps) ||
-    rec.unsyncedOps.length === 0
-  ) {
-    return null;
-  }
-  const committedOps = parseFugueOps(rec.committedOps, {
-    maxOps: 200_000,
-    allowLegacySurrogate: true,
-  });
-  const unsyncedOps = parseFugueOps(rec.unsyncedOps, {
-    maxOps: 200_000,
-    allowLegacySurrogate: true,
-  });
-  if (!committedOps || !unsyncedOps || unsyncedOps.length === 0) return null;
-
-  const unsyncedInsertIds = new Set<string>();
-  for (const op of unsyncedOps) {
-    if (op.tag === "insert") {
-      unsyncedInsertIds.add(`${op.id.replica}:${op.id.counter}`);
-    }
-  }
-  if (unsyncedInsertIds.size === 0) return null;
-
-  const doc = new FugueDoc(1);
-  doc.applyRemoteOps(committedOps);
-  doc.applyRemoteOps(unsyncedOps);
-  const chars: string[] = [];
-  for (const node of doc.getVisibleNodes()) {
-    if (unsyncedInsertIds.has(`${node.id.replica}:${node.id.counter}`)) {
-      chars.push(node.value);
-    }
-  }
-  return chars.length > 0 ? chars.join("") : null;
 }
 
 function wsOrigin(): string {
@@ -369,9 +314,6 @@ export function App() {
   const [revokedDrafts, setRevokedDrafts] = useState<
     Array<{ id: string; noteId: string; title: string; text: string; copied?: boolean }>
   >([]);
-  const [legacyDrafts, setLegacyDrafts] = useState<
-    Array<{ id: string; noteId: string; text: string; copied?: boolean }>
-  >([]);
   const [storageWarning, setStorageWarning] = useState(false);
 
   // Active FugueDoc state
@@ -393,7 +335,7 @@ export function App() {
     inputType?: string
   } | null>(null);
   const compStartSelectionRef = useRef<{ start: number; end: number } | null>(null);
-  const outboundChunksRef = useRef<FugueOp[][]>([]);
+  const outboundChunksRef = useRef<WirePackedOp[][]>([]);
   const chunkInFlightRef = useRef(false);
   const ackTimerRef = useRef<number | null>(null);
   const notesRef = useRef<NoteSummary[]>([]);
@@ -415,12 +357,12 @@ export function App() {
   selectedIdRef.current = selectedId;
 
   const storageKey = useCallback(
-    (noteId: string) => `chorus_sync_v5_${noteId}_${email ?? ""}`,
+    (noteId: string) => `chorus_sync_v6_${noteId}_${email ?? ""}`,
     [email],
   );
 
   const preflightKey = useCallback(
-    (noteId: string) => `chorus_preflight_v1_${noteId}_${email ?? ""}`,
+    (noteId: string) => `chorus_preflight_v2_${noteId}_${email ?? ""}`,
     [email],
   );
 
@@ -448,29 +390,8 @@ export function App() {
   );
 
   const revokedDraftsKey = useCallback(
-    (userEmail: string) => `chorus_revoked_drafts_v1_${userEmail}`,
+    (userEmail: string) => `chorus_revoked_drafts_v2_${userEmail}`,
     [],
-  );
-
-  const legacyDraftsKey = useCallback(
-    (userEmail: string) => `chorus_legacy_drafts_v1_${userEmail}`,
-    [],
-  );
-
-  const persistLegacyDrafts = useCallback(
-    (
-      userEmail: string,
-      list: Array<{ id: string; noteId: string; text: string; copied?: boolean }>,
-    ) => {
-      try {
-        const clean = list.map(({ id, noteId, text }) => ({ id, noteId, text }));
-        if (clean.length === 0) sessionStorage.removeItem(legacyDraftsKey(userEmail));
-        else sessionStorage.setItem(legacyDraftsKey(userEmail), JSON.stringify(clean));
-      } catch {
-        // ignore quota errors
-      }
-    },
-    [legacyDraftsKey],
   );
 
   const persistRevokedDrafts = useCallback(
@@ -549,89 +470,6 @@ export function App() {
       setRevokedDrafts([]);
     }
   }, [email, revokedDraftsKey]);
-
-  // One-time recovery of unsynced author text from pre-v5 `chorus_room_v2_*` snapshots
-  // (never replaying old provisional replica IDs; immediately clears old storage keys).
-  useEffect(() => {
-    if (!email) {
-      setLegacyDrafts([]);
-      return;
-    }
-    const existing: Array<{ id: string; noteId: string; text: string; copied?: boolean }> = [];
-    try {
-      const raw = sessionStorage.getItem(legacyDraftsKey(email));
-      if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (
-              item &&
-              typeof item === "object" &&
-              typeof (item as Record<string, unknown>).id === "string" &&
-              typeof (item as Record<string, unknown>).noteId === "string" &&
-              typeof (item as Record<string, unknown>).text === "string" &&
-              ((item as Record<string, unknown>).text as string).length > 0
-            ) {
-              existing.push({
-                id: (item as Record<string, unknown>).id as string,
-                noteId: (item as Record<string, unknown>).noteId as string,
-                text: (item as Record<string, unknown>).text as string,
-                copied: false,
-              });
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore corrupt recovery store
-    }
-
-    const legacyPrefix = "chorus_room_v2_";
-    const suffix = `_${email}`;
-    const legacyKeys: string[] = [];
-    try {
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const k = sessionStorage.key(i);
-        if (k && k.startsWith(legacyPrefix) && k.endsWith(suffix)) {
-          legacyKeys.push(k);
-        }
-      }
-    } catch {
-      // ignore
-    }
-
-    let changed = false;
-    for (const k of legacyKeys) {
-      const noteId = k.slice(legacyPrefix.length, k.length - suffix.length);
-      let draftText: string | null = null;
-      try {
-        const raw = sessionStorage.getItem(k);
-        if (raw) draftText = extractLegacyRoomDraft(raw);
-      } catch {
-        draftText = null;
-      }
-      // Remove the obsolete v2 key BEFORE persisting the smaller recovery entry
-      try {
-        sessionStorage.removeItem(k);
-      } catch {
-        // ignore
-      }
-      if (draftText && !existing.some((d) => d.noteId === noteId && d.text === draftText)) {
-        existing.push({
-          id: `legacy:${noteId}:${Date.now()}:${existing.length}`,
-          noteId,
-          text: draftText,
-          copied: false,
-        });
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      persistLegacyDrafts(email, existing);
-    }
-    setLegacyDrafts(existing);
-  }, [email, legacyDraftsKey, persistLegacyDrafts]);
 
   const persistLocalClient = useCallback(
     (noteId: string, rc: SyncClient) => {
@@ -895,8 +733,8 @@ export function App() {
           }
         }
         const suffix = `_${email}`;
-        const syncPrefix = "chorus_sync_v5_";
-        const preflightPrefix = "chorus_preflight_v1_";
+        const syncPrefix = "chorus_sync_v6_";
+        const preflightPrefix = "chorus_preflight_v2_";
         try {
           for (let i = 0; i < sessionStorage.length; i++) {
             const key = sessionStorage.key(i);
@@ -1106,7 +944,7 @@ export function App() {
   );
 
   const enqueueChunks = useCallback(
-    (ws: WebSocket | null, chunks: FugueOp[][]) => {
+    (ws: WebSocket | null, chunks: WirePackedOp[][]) => {
       if (chunks.length === 0) return;
       for (const ops of chunks) {
         if (ops.length > 0) outboundChunksRef.current.push(ops);
@@ -1152,7 +990,7 @@ export function App() {
 
       const handleWelcome = (msg: SyncWelcomeMessage) => {
         if (closed || roomWsRef.current !== ws) return;
-        let chunksToSend: FugueOp[][] = [];
+        let chunksToSend: WirePackedOp[][] = [];
         let mismatch = false;
         runWithAnchoredCaret(noteId, (rc) => {
           const res = rc.onWelcome(msg);
@@ -1179,7 +1017,7 @@ export function App() {
         }
       };
 
-      const handleRemoteOps = (ops: FugueOp[]) => {
+      const handleRemoteOps = (ops: WirePackedOp[]) => {
         if (closed || roomWsRef.current !== ws) return;
         runWithAnchoredCaret(noteId, (rc) => {
           rc.onRemoteOps(ops);
@@ -1252,7 +1090,7 @@ export function App() {
             chunkInFlightRef.current = false;
             const rc = clientRef.current;
             if (rc) {
-              const { needsResync } = rc.onAck(syncMsg.keys);
+              const { needsResync } = rc.onAck(syncMsg);
               reconnectDelayMs = 1_000;
               persistLocalClient(noteId, rc);
               syncUiFromClient();
@@ -1390,7 +1228,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const flushLocalResult = (chunks: FugueOp[][]) => {
+  const flushLocalResult = (chunks: WirePackedOp[][]) => {
     if (!selectedId || !clientRef.current) return;
     persistLocalClient(selectedId, clientRef.current);
     syncUiFromClient();
@@ -1774,21 +1612,18 @@ export function App() {
                   const k = sessionStorage.key(i);
                   if (
                     k &&
-                    (k.startsWith("chorus_sync_v5_") ||
-                      k.startsWith("chorus_preflight_v1_") ||
-                      k.startsWith("chorus_room_v2_")) &&
+                    (k.startsWith("chorus_sync_v6_") ||
+                      k.startsWith("chorus_preflight_v2_")) &&
                     k.endsWith(suffix)
                   ) {
                     sessionStorage.removeItem(k);
                   }
                 }
                 sessionStorage.removeItem(revokedDraftsKey(email));
-                sessionStorage.removeItem(legacyDraftsKey(email));
               } catch {
                 // ignore
               }
               setRevokedDrafts([]);
-              setLegacyDrafts([]);
               pendingRemovalClientsRef.current.clear();
               inMemoryFallbackRef.current.clear();
               setEmail(null);
@@ -1970,52 +1805,6 @@ export function App() {
                 </div>
               </div>
             ))}
-
-            {legacyDrafts.map((draft) => {
-              const title = notes.find((n) => n.id === draft.noteId)?.title;
-              return (
-                <div
-                  key={draft.id}
-                  className="inline-banner denied"
-                  data-testid="legacy-upgrade-draft-banner"
-                >
-                  <span>
-                    {title
-                      ? `Unsaved draft from “${title}” (previous Chorus version) was recovered locally.`
-                      : "Unsaved draft from a previous Chorus version was recovered locally."}
-                  </span>
-                  <div className="header-group">
-                    <button
-                      className="ghost-text-btn"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(draft.text);
-                          setLegacyDrafts((prev) =>
-                            prev.map((d) => (d.id === draft.id ? { ...d, copied: true } : d)),
-                          );
-                        } catch {
-                          // ignore clipboard errors
-                        }
-                      }}
-                    >
-                      {draft.copied ? "Copied!" : "Copy unsaved text"}
-                    </button>
-                    <button
-                      className="ghost-text-btn"
-                      onClick={() => {
-                        setLegacyDrafts((prev) => {
-                          const next = prev.filter((d) => d.id !== draft.id);
-                          if (email) persistLegacyDrafts(email, next);
-                          return next;
-                        });
-                      }}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
 
             {(rejectedDraftText || preflightDraftText) && (
               <div className="inline-banner denied" data-testid="rejected-draft-banner">

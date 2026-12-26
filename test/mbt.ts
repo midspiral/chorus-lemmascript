@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FugueDoc, SyncClient, type FugueOp } from "fugue-lemmascript";
+import { FugueDoc, parsePackedLog, SyncClient, type WirePackedOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { NoteSummary, ServerRoomMessage } from "../src/protocol.js";
 
@@ -288,7 +288,7 @@ try {
           .nextWhere((m) => m.type === "ack")
           .then((m) => {
             const ack = m as Extract<ServerRoomMessage, { type: "ack" }>;
-            const { needsResync } = clients[sender].onAck(ack.keys);
+            const { needsResync } = clients[sender].onAck(ack);
             assert.equal(needsResync, false);
           });
 
@@ -462,6 +462,7 @@ try {
                   type: "rejected",
                   reason: rev.reason,
                   fullOps: [],
+                  serverSyncState: { vv: {}, dots: [], deleted: [] },
                 });
                 closeSession(tab);
               }
@@ -476,11 +477,13 @@ try {
           const serverData = (await stateRes.json()) as {
             note: NoteSummary;
             text: string;
-            ops: FugueOp[];
+            ops: WirePackedOp[];
           };
 
           const serverDoc = new FugueDoc(1);
-          serverDoc.applyRemoteOps(serverData.ops);
+          const parsedServerOps = parsePackedLog(serverData.ops);
+          assert.ok(parsedServerOps !== null, "Server /state must return valid v3 packed ops");
+          serverDoc.applyPackedDelta(parsedServerOps);
 
           // Unique 52-bit CSPRNG replica IDs across all 3 SyncClient instances!
           const repIds = new Set(SESSIONS.map((s) => clients[s].getReplicaId()));

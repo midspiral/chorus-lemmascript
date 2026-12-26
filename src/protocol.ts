@@ -1,27 +1,33 @@
 import {
-  chunkOps,
+  encodePackedLog,
   fugueOpKey,
   parseClientMessage,
   parseCursorAnchor,
+  parsePackedLog,
   parseServerMessage,
   type CursorAnchor,
   type FugueOp,
+  type PackedOp,
   type SyncClientMessage,
   type SyncServerMessage,
   type SyncState,
+  type WirePackedOp,
 } from "fugue-lemmascript";
 
 export {
-  chunkOps,
+  encodePackedLog,
   fugueOpKey,
   parseClientMessage,
   parseCursorAnchor,
+  parsePackedLog,
   parseServerMessage,
   type CursorAnchor,
   type FugueOp,
+  type PackedOp,
   type SyncClientMessage,
   type SyncServerMessage,
   type SyncState,
+  type WirePackedOp,
 };
 
 export const MAX_DOC_NODES = 12_000;

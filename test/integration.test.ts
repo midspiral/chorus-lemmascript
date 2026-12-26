@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { chunkOps, FugueDoc, SyncClient, type FugueOp } from "fugue-lemmascript";
+import { FugueDoc, SyncClient, wirePackedLogLogicalLen, type WirePackedOp } from "fugue-lemmascript";
 import { convertV4MiniflareOptions, Miniflare, type WebSocket } from "miniflare";
 import type { IndexServerMessage, NoteSummary, ServerRoomMessage } from "../src/protocol.js";
 
@@ -165,13 +165,13 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     return devCode;
   }
 
-  async function sendAndAck(ws: WsInbox<ServerRoomMessage>, rc: SyncClient, ops: FugueOp[]) {
+  async function sendAndAck(ws: WsInbox<ServerRoomMessage>, rc: SyncClient, ops: WirePackedOp[]) {
     ws.send({ type: "ops", ops });
     const ack = (await ws.nextWhere((m) => m.type === "ack")) as Extract<
       ServerRoomMessage,
       { type: "ack" }
     >;
-    const { needsResync } = rc.onAck(ack.keys);
+    const { needsResync } = rc.onAck(ack);
     assert.equal(needsResync, false);
     return ack;
   }
@@ -411,9 +411,9 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
 
     const bobWs = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
     const { opsToSend: bobPreOps } = await handshake(bobWs, bobClient);
-    assert.equal(bobPreOps.length, 3);
+    assert.equal(wirePackedLogLogicalLen(bobPreOps), 3);
     assert.ok(
-      bobPreOps.every((op) => op.tag === "insert" && op.id.replica === bobClient.getReplicaId()),
+      bobPreOps.every((op) => op[0] === "i" && op[1] === bobClient.getReplicaId()),
       "Pre-welcome ops keep Bob's immutable 52-bit replicaId!",
     );
 
@@ -487,12 +487,20 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     //    still thinking `connected === true`, then disconnects and reconnects -> preserved!
     bobWs2.close();
     const { opsToSend: lostInFlight } = bobClient.insert(bobClient.getDoc().length, " world");
-    assert.equal(lostInFlight.length, 6, "In-flight edit while connected produces opsToSend");
+    assert.equal(
+      wirePackedLogLogicalLen(lostInFlight),
+      6,
+      "In-flight edit while connected produces 6 logical ops in opsToSend",
+    );
     bobClient.onDisconnect();
 
     const bobWs3 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
     const { opsToSend: recoveredOps } = await handshake(bobWs3, bobClient);
-    assert.equal(recoveredOps.length, 6, "All 6 in-flight chars must survive silent drop!");
+    assert.equal(
+      wirePackedLogLogicalLen(recoveredOps),
+      6,
+      "All 6 in-flight chars must survive silent drop!",
+    );
     await sendAndAck(bobWs3, bobClient, recoveredOps);
     const aliceGotWorld = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
@@ -549,8 +557,8 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
 
     const bobWs4 = await openWs<ServerRoomMessage>(bobJar, `/api/notes/${note.id}/ws`);
     const { opsToSend: bobDelOps } = await handshake(bobWs4, bobReloaded);
-    assert.equal(bobDelOps.length, 5);
-    assert.ok(bobDelOps.every((op) => op.tag === "delete"));
+    assert.equal(wirePackedLogLogicalLen(bobDelOps), 5);
+    assert.ok(bobDelOps.every((op) => op[0] === "d"));
     await sendAndAck(bobWs4, bobReloaded, bobDelOps);
 
     const aliceGotDel = (await aliceWs.nextWhere((m) => m.type === "ops")) as Extract<
@@ -567,13 +575,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     // 8. Missing causal parent rejected + cross-user replica ownership spoofing rejected
     //    + oversized batch rejected + post-rejection resyncHello on SAME socket preserves counter floor!
     const bobRepBeforeRej = bobReloaded.getReplicaId();
-    const orphanOp: FugueOp = {
-      tag: "insert",
-      id: { replica: bobRepBeforeRej, counter: 500 },
-      parent: { replica: 999, counter: 999 },
-      side: "right",
-      value: "?",
-    };
+    const orphanOp: WirePackedOp = ["i", bobRepBeforeRej, 500, 999, 999, "r", "?"];
     bobWs4.send({ type: "ops", ops: [orphanOp] });
     const orphanRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
@@ -594,13 +596,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     await bobWs4.nextWhere((m) => m.type === "welcome");
 
     // Cross-user spoofing: Bob forging an insert using Alice's 52-bit replicaId MUST be rejected!
-    const spoofOp: FugueOp = {
-      tag: "insert",
-      id: { replica: aliceClient.getReplicaId(), counter: 999 },
-      parent: { replica: 0, counter: 0 },
-      side: "right",
-      value: "Z",
-    };
+    const spoofOp: WirePackedOp = ["i", aliceClient.getReplicaId(), 999, 0, 0, "r", "Z"];
     bobWs4.send({ type: "ops", ops: [spoofOp] });
     const spoofRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
@@ -612,13 +608,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     bobWs4.send(bobReloaded.createHelloMessage());
     await bobWs4.nextWhere((m) => m.type === "welcome");
 
-    const hugeOps: FugueOp[] = Array.from({ length: 4001 }, (_, i) => ({
-      tag: "insert" as const,
-      id: { replica: bobRepBeforeRej, counter: 100 + i },
-      parent: { replica: 0, counter: 0 },
-      side: "right" as const,
-      value: "a",
-    }));
+    const hugeOps: WirePackedOp[] = [["i", bobRepBeforeRej, 100, 0, 0, "r", "a".repeat(4001)]];
     bobWs4.send({ type: "ops", ops: hugeOps });
     const hugeRej = (await bobWs4.nextWhere((m) => m.type === "rejected")) as Extract<
       ServerRoomMessage,
@@ -665,7 +655,11 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
 
     // 9b. Emoji code-point sync + UTF-16 caret preservation
     const { opsToSend: emojiOps } = aliceClient.insert(aliceClient.getDoc().length, " 🚀");
-    assert.equal(emojiOps.length, 2, "Space + 🚀 must be 2 code-point ops");
+    assert.equal(
+      wirePackedLogLogicalLen(emojiOps),
+      2,
+      "Space + 🚀 must be 2 logical code-point ops",
+    );
     await sendAndAck(aliceWs, aliceClient, emojiOps);
     const bobGotEmoji = (await bobWs5.nextWhere((m) => m.type === "ops")) as Extract<
       ServerRoomMessage,
@@ -696,20 +690,8 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     badBatchWs.send({
       type: "ops",
       ops: [
-        {
-          tag: "insert",
-          id: { replica: repId, counter: 1 },
-          parent: { replica: 0, counter: 0 },
-          side: "left",
-          value: "x",
-        },
-        {
-          tag: "insert",
-          id: { replica: repId, counter: 2 },
-          parent: { replica: repId, counter: 1 },
-          side: "right",
-          value: "y",
-        },
+        ["i", repId, 1, 0, 0, "l", "x"],
+        ["i", repId, 2, repId, 1, "r", "y"],
       ],
     });
     const badBatchRej = (await badBatchWs.nextWhere((m) => m.type === "rejected")) as Extract<
@@ -895,8 +877,8 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     const clonedWs = await openWs<ServerRoomMessage>(aliceJar, `/api/notes/${cloneNote.id}/ws`);
     const origHand = await handshake(origWs2, origTab);
     const clonedHand = await handshake(clonedWs, clonedTab);
-    assert.equal(origHand.opsToSend.length, 6);
-    assert.equal(clonedHand.opsToSend.length, 6);
+    assert.equal(wirePackedLogLogicalLen(origHand.opsToSend), 6);
+    assert.equal(wirePackedLogLogicalLen(clonedHand.opsToSend), 6);
     await sendAndAck(origWs2, origTab, origHand.opsToSend);
     await sendAndAck(clonedWs, clonedTab, clonedHand.opsToSend);
     assert.equal(origTab.getText(), "hi there");
@@ -952,11 +934,11 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
 
     // Root sentinel is 1 node -> insert 11,999 chars across 4 batches
     for (const chunkLen of [3000, 3000, 3000, 2999]) {
-      const { opsToSend: batchOps } = capClient.insert(
+      const { chunks } = capClient.insert(
         capClient.getDoc().length,
         "x".repeat(chunkLen),
       );
-      for (const c of chunkOps(batchOps, 3000)) {
+      for (const c of chunks) {
         await sendAndAck(capWs, capClient, c);
       }
     }
@@ -1037,15 +1019,7 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
     await handshake(bobPostRestartWs, bobPostRestart);
     bobPostRestartWs.send({
       type: "ops",
-      ops: [
-        {
-          tag: "insert",
-          id: { replica: aliceClient.getReplicaId(), counter: 9999 },
-          parent: { replica: 0, counter: 0 },
-          side: "right",
-          value: "S",
-        },
-      ],
+      ops: [["i", aliceClient.getReplicaId(), 9999, 0, 0, "r", "S"]],
     });
     const postRestartSpoofRej = (await bobPostRestartWs.nextWhere(
       (m) => m.type === "rejected",
@@ -1128,35 +1102,26 @@ test("real Worker + SQLite Durable Objects: OTP security & per-IP limits, RBAC 4
   }
 });
 
-test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corrupt KV 'doc' never overwrites data", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "chorus-legacy-"));
+test("v0.3 R4: SQLite fugue_packed_batches_v3 persists compact runs, fails closed on corrupt/orphan rows, and returns 400 on malformed HTTP inputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chorus-v3-storage-"));
   try {
-    // 1. Seed a legacy v0.1 single-key KV ("meta" + "doc") note and a corrupt note using the same SQLite DO storage
-    const legacyDoc = new FugueDoc(2);
-    legacyDoc.insert(0, "Legacy 🚀 note!");
-    legacyDoc.delete(6, 1); // delete space before 🚀
-    legacyDoc.insert(6, " "); // re-insert space
-    const legacySavedDoc = legacyDoc.save();
-    assert.equal(legacyDoc.toString(), "Legacy 🚀 note!");
-
     const seederScript = `
       import { DurableObject } from "cloudflare:workers";
       export class NoteRoom extends DurableObject {
         async fetch(request) {
           const url = new URL(request.url);
           if (request.method === "GET" && url.pathname === "/inspect") {
-            const doc = await this.ctx.storage.get("doc");
             const batches = this.ctx.storage.sql
-              .exec("SELECT ops_json FROM fugue_batches ORDER BY seq")
+              .exec("SELECT ops_json FROM fugue_packed_batches_v3 ORDER BY seq")
               .toArray().map((row) => row.ops_json);
-            return Response.json({ hasDoc: doc !== undefined, doc: doc ?? null, batchCount: batches.length, batches });
+            return Response.json({ batchCount: batches.length, batches });
           }
           const body = await request.json();
-          if (body.batch) {
-            this.ctx.storage.sql.exec("CREATE TABLE fugue_batches (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)");
-            this.ctx.storage.sql.exec("INSERT INTO fugue_batches (ops_json) VALUES (?)", body.batch);
+          this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS fugue_packed_batches_v3 (seq INTEGER PRIMARY KEY, ops_json TEXT NOT NULL)");
+          if (body.batch !== undefined) {
+            this.ctx.storage.sql.exec("INSERT INTO fugue_packed_batches_v3 (ops_json) VALUES (?)", body.batch);
           }
-          await this.ctx.storage.put({ meta: body.meta, doc: body.doc });
+          await this.ctx.storage.put({ meta: body.meta });
           return new Response("ok");
         }
       }
@@ -1175,7 +1140,7 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
 
     const seederMf = new Miniflare({
       ...convertV4MiniflareOptions({
-        name: "chorus-legacy-test",
+        name: "chorus-v3-storage-test",
         modules: true,
         script: seederScript,
         compatibilityDate: "2026-11-30",
@@ -1188,22 +1153,6 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       resourcePersistencePath: dir,
     });
 
-    const seedGood = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=nlegacy1", {
-      method: "POST",
-      body: JSON.stringify({
-        meta: {
-          id: "nlegacy1",
-          title: "Legacy Note",
-          members: { "alice@example.com": "owner" },
-          nextReplicaId: 5,
-          updatedAt: Date.now(),
-          deleted: false,
-        },
-        doc: legacySavedDoc,
-      }),
-    });
-    assert.equal(seedGood.status, 200);
-
     const seedCorrupt = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=ncorrupt1", {
       method: "POST",
       body: JSON.stringify({
@@ -1211,71 +1160,34 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
           id: "ncorrupt1",
           title: "Corrupt Note",
           members: { "alice@example.com": "owner" },
-          nextReplicaId: 2,
           updatedAt: Date.now(),
           deleted: false,
         },
-        doc: "{not valid json!!!",
+        batch: "{not valid json!!!",
       }),
     });
     assert.equal(seedCorrupt.status, 200);
 
-    // Wave 2: valid JSON legacy KV snapshot with a missing parent (leaves unresolved pending op!)
-    const orphanDocJson = JSON.stringify({
-      version: 1,
-      replicaId: 2,
-      counter: 1,
-      ops: [
-        {
-          tag: "insert",
-          id: { replica: 2, counter: 1 },
-          parent: { replica: 99, counter: 1 },
-          side: "right",
-          value: "x",
-        },
-      ],
-      pending: [],
-    });
     const seedOrphan = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=norphan1", {
       method: "POST",
       body: JSON.stringify({
         meta: {
           id: "norphan1",
-          title: "Orphan Legacy Note",
+          title: "Orphan Note",
           members: { "alice@example.com": "owner" },
-          nextReplicaId: 3,
           updatedAt: Date.now(),
           deleted: false,
         },
-        doc: orphanDocJson,
+        batch: JSON.stringify([["i", 2, 1, 99, 1, "r", "x"]]),
       }),
     });
     assert.equal(seedOrphan.status, 200);
-
-    // The first insert is (2, 1) in both stores, but KV says "L" and SQLite says "X".
-    const conflictingBatch = JSON.stringify(new FugueDoc(2).insert(0, "X"));
-    const seedConflict = await seederMf.dispatchFetch("http://127.0.0.1:8787/seed?id=nconflict1", {
-      method: "POST",
-      body: JSON.stringify({
-        meta: {
-          id: "nconflict1",
-          title: "Conflicting Legacy Note",
-          members: { "alice@example.com": "owner" },
-          updatedAt: Date.now(),
-          deleted: false,
-        },
-        doc: legacySavedDoc,
-        batch: conflictingBatch,
-      }),
-    });
-    assert.equal(seedConflict.status, 200);
     await seederMf.dispose();
 
-    // 2. Boot the REAL upgraded production worker against the exact same DO persistence directory!
     const makeProd = () =>
       new Miniflare({
         ...convertV4MiniflareOptions({
-          name: "chorus-legacy-test",
+          name: "chorus-v3-storage-test",
           modules: true,
           scriptPath: "dist/worker/index.js",
           compatibilityDate: "2026-11-30",
@@ -1314,120 +1226,74 @@ test("legacy KV 'doc' snapshot migrates cleanly to SQLite fugue_batches and corr
       200,
     );
 
-    // Good legacy note loads seamlessly with exact text & emoji!
-    const goodRes = await api("/api/notes/nlegacy1");
-    assert.equal(goodRes.status, 200);
-    const goodData = (await goodRes.json()) as { text: string };
-    assert.equal(goodData.text, "Legacy 🚀 note!");
+    // Create a clean v3 note and write compressed emoji text over WS
+    const createRes = await api("/api/notes", {
+      method: "POST",
+      body: JSON.stringify({ title: "Packed v3 Note" }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as NoteSummary;
 
-    // Edit migrated note over WS using SyncClient
-    const wsRes = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/nlegacy1/ws", {
+    const wsRes = await mf.dispatchFetch(`http://127.0.0.1:8787/api/notes/${created.id}/ws`, {
       headers: { Upgrade: "websocket", Cookie: jar.header() },
     });
     assert.equal(wsRes.status, 101);
     const ws = new WsInbox<ServerRoomMessage>(wsRes.webSocket!);
-    const client = new SyncClient({ roomId: "nlegacy1" });
+    const client = new SyncClient({ roomId: created.id });
     ws.send(client.createHelloMessage());
     const welcome = (await ws.nextWhere((m) => m.type === "welcome")) as Extract<
       ServerRoomMessage,
       { type: "welcome" }
     >;
     assert.equal(client.onWelcome(welcome).mismatch, null);
-    assert.equal(client.getText(), "Legacy 🚀 note!");
-    const { opsToSend } = client.insert(client.getDoc().length, " + v0.2");
+    const { opsToSend } = client.insert(0, "Packed 🚀 v3 note!");
+    assert.equal(opsToSend.length, 1, "entire string must pack into 1 insertRun tuple");
     ws.send({ type: "ops", ops: opsToSend });
     await ws.nextWhere((m) => m.type === "ack");
     ws.close();
 
-    // Corrupt note MUST return 500 (never silently replaced with an empty doc!)
-    const corruptRes1 = await api("/api/notes/ncorrupt1");
-    assert.equal(corruptRes1.status, 500);
-    const corruptWs = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/ncorrupt1/ws", {
-      headers: { Upgrade: "websocket", Cookie: jar.header() },
-    });
-    assert.equal(corruptWs.status, 500);
+    // Corrupt & orphan SQLite rows MUST return 500 (never silently open empty!)
+    assert.equal((await api("/api/notes/ncorrupt1")).status, 500);
+    assert.equal(
+      (
+        await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/ncorrupt1/ws", {
+          headers: { Upgrade: "websocket", Cookie: jar.header() },
+        })
+      ).status,
+      500,
+    );
+    assert.equal((await api("/api/notes/norphan1")).status, 500);
+    assert.equal(
+      (
+        await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/norphan1/ws", {
+          headers: { Upgrade: "websocket", Cookie: jar.header() },
+        })
+      ).status,
+      500,
+    );
 
-    // Wave 2: Legacy note with unresolved pending op MUST report 500 and NEVER delete KV "doc"!
-    const orphanRes1 = await api("/api/notes/norphan1");
-    assert.equal(orphanRes1.status, 500);
-    const orphanWs = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/norphan1/ws", {
-      headers: { Upgrade: "websocket", Cookie: jar.header() },
-    });
-    assert.equal(orphanWs.status, 500);
-    const conflictStatus = (await api("/api/notes/nconflict1")).status;
-
-    // Restart prod worker again -> migrated note persists in SQLite fugue_batches & corrupt/orphan stay 500!
+    // Restart worker -> packed note persists cleanly & corrupt/orphan stay 500
     await mf.dispose();
     mf = makeProd();
+    const afterRestart = await api(`/api/notes/${created.id}`);
+    assert.equal(afterRestart.status, 200);
+    assert.equal(((await afterRestart.json()) as { text: string }).text, "Packed 🚀 v3 note!");
+    assert.equal((await api("/api/notes/ncorrupt1")).status, 500);
+    assert.equal((await api("/api/notes/norphan1")).status, 500);
 
-    const goodAfterRestart = await api("/api/notes/nlegacy1");
-    assert.equal(goodAfterRestart.status, 200);
-    assert.equal(((await goodAfterRestart.json()) as { text: string }).text, "Legacy 🚀 note! + v0.2");
-
-    const corruptAfterRestart = await api("/api/notes/ncorrupt1");
-    assert.equal(corruptAfterRestart.status, 500);
-
-    const orphanAfterRestart = await api("/api/notes/norphan1");
-    assert.equal(orphanAfterRestart.status, 500);
-    const conflictAfterRestart = (await api("/api/notes/nconflict1")).status;
-
-    await mf.dispose();
-
-    // Inspect raw durable storage directly to verify "doc" was retained intact for norphan1
-    // (and deleted after successful migration for nlegacy1)!
-    const inspectorMf = new Miniflare({
-      ...convertV4MiniflareOptions({
-        name: "chorus-legacy-test",
-        modules: true,
-        script: seederScript,
-        compatibilityDate: "2026-11-30",
-        durableObjects: {
-          NOTE_ROOMS: { className: "NoteRoom", useSQLite: true },
-          USER_INDEX: { className: "UserIndex", useSQLite: true },
-        },
-        durableObjectsPersist: dir,
-      }),
-      resourcePersistencePath: dir,
+    // Malformed JSON and malformed URL encoding return 400 (never 500!)
+    const badJsonRes = await mf.dispatchFetch(`http://127.0.0.1:8787/api/notes/${created.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: jar.header() },
+      body: "{bad json",
     });
-    const inspOrphan = (await (
-      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=norphan1")
-    ).json()) as { hasDoc: boolean; doc: string | null; batchCount: number };
-    assert.equal(inspOrphan.hasDoc, true, "KV 'doc' MUST be retained when replay leaves pending ops!");
-    assert.equal(inspOrphan.doc, orphanDocJson);
-    assert.equal(inspOrphan.batchCount, 0, "Zero SQLite batches may be written on failed migration!");
+    assert.equal(badJsonRes.status, 400, "Malformed JSON body must return 400");
 
-    const inspLegacy = (await (
-      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=nlegacy1")
-    ).json()) as { hasDoc: boolean; doc: string | null; batchCount: number };
-    assert.equal(inspLegacy.hasDoc, false, "KV 'doc' should be deleted after clean migration");
-    assert.ok(inspLegacy.batchCount >= 1);
-
-    const conflict = (await (
-      await inspectorMf.dispatchFetch("http://127.0.0.1:8787/inspect?id=nconflict1")
-    ).json()) as { doc: string | null; batches: string[] };
-    await inspectorMf.dispose();
-    assert.equal(conflictStatus, 500, "A conflicting insert must block migration");
-    assert.equal(conflictAfterRestart, 500);
-    assert.equal(conflict.doc, legacySavedDoc);
-    assert.deepEqual(conflict.batches, [conflictingBatch]);
-
-    // Batch B: malformed JSON and malformed URL encoding return 400 (never 500!)
-    const mfBad = makeProd();
-    try {
-      const badJsonRes = await mfBad.dispatchFetch("http://127.0.0.1:8787/api/notes/nlegacy1", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", Cookie: jar.header() },
-        body: "{bad json",
-      });
-      assert.equal(badJsonRes.status, 400, "Malformed JSON body must return 400");
-
-      const badUriRes = await mfBad.dispatchFetch("http://127.0.0.1:8787/api/notes/%", {
-        headers: { Cookie: jar.header() },
-      });
-      assert.equal(badUriRes.status, 400, "Malformed URI encoding must return 400");
-    } finally {
-      await mfBad.dispose();
-    }
+    const badUriRes = await mf.dispatchFetch("http://127.0.0.1:8787/api/notes/%", {
+      headers: { Cookie: jar.header() },
+    });
+    assert.equal(badUriRes.status, 400, "Malformed URI encoding must return 400");
+    await mf.dispose();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
