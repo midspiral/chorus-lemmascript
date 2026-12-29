@@ -11,6 +11,8 @@ import {
   type TextEditHint,
   type WirePackedOp,
 } from "fugue-lemmascript";
+import chorusMark from "./assets/chorus.svg";
+import { Icon } from "./Icon";
 import { MarkdownPreview } from "./markdown";
 import {
   isValidEmail,
@@ -77,163 +79,12 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-// ── Minimalist Icons (Fixed 16x16 footprint, zero layout shift) ─────────────
-
-function SidebarIcon() {
+function Wordmark() {
   return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="3" y="4" width="18" height="16" rx="3" />
-      <line x1="9" y1="4" x2="9" y2="20" />
-    </svg>
-  );
-}
-
-function PlusIcon() {
-  return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      aria-hidden="true"
-    >
-      <path d="M12 5v14M5 12h14" />
-    </svg>
-  );
-}
-
-function ThemeIcon({ theme }: { theme: "light" | "dark" }) {
-  return theme === "light" ? (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </svg>
-  ) : (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-    </svg>
-  );
-}
-
-function SyncIcon({ state }: { state: "synced" | "syncing" | "offline" }) {
-  if (state === "offline") {
-    return (
-      <svg
-        width="16"
-        height="16"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M2 2l20 20" />
-        <path d="M6.5 19H18a4 4 0 0 0 .9-7.9A5.5 5.5 0 0 0 9.6 6.2" />
-        <path d="M5.5 9.6A4.5 4.5 0 0 0 6.5 19" />
-      </svg>
-    );
-  }
-  if (state === "syncing") {
-    return (
-      <svg
-        width="16"
-        height="16"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M17.5 19H9a5 5 0 1 1 .9-9.9 6 6 0 0 1 11.4 2.1A4 4 0 0 1 17.5 19Z" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M17.5 19H9a5 5 0 1 1 .9-9.9 6 6 0 0 1 11.4 2.1A4 4 0 0 1 17.5 19Z" />
-      <path d="m9.5 14 2 2 4-4" />
-    </svg>
-  );
-}
-
-function PreviewIcon({ preview }: { preview: boolean }) {
-  return preview ? (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 20h9" />
-      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
-    </svg>
-  ) : (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
-      <circle cx="12" cy="12" r="2.5" />
-    </svg>
+    <span className="wordmark">
+      <img src={chorusMark} alt="" />
+      Chorus
+    </span>
   );
 }
 
@@ -293,6 +144,13 @@ export function App() {
 
   // Workspace
   const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport());
+  useEffect(() => {
+    const mobile = window.matchMedia(MOBILE_MEDIA);
+    const onLayoutChange = () => setSidebarOpen(!mobile.matches);
+    mobile.addEventListener("change", onLayoutChange);
+    return () => mobile.removeEventListener("change", onLayoutChange);
+  }, []);
+
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesLoaded, setNotesLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -1333,26 +1191,27 @@ export function App() {
 
   if (!authReady) return null;
 
+  const themeButton = (
+    <button
+      className="icon-btn"
+      onClick={toggleTheme}
+      title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+      aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+    >
+      <Icon name={theme === "light" ? "moon" : "sun"} />
+    </button>
+  );
+
   // ── Email OTP Sign-In ─────────────────────────────────────────────────────
   if (!email) {
     return (
       <div className="auth-page">
-        <div className="corner-toggle">
-          <button
-            className="icon-btn"
-            onClick={toggleTheme}
-            title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-            aria-label="Toggle theme"
-          >
-            <ThemeIcon theme={theme} />
-          </button>
-        </div>
+        <header className="auth-header">
+          <Wordmark />
+          {themeButton}
+        </header>
 
-        <div className="auth-card">
-          <div className="mark">C</div>
-          <h1>Chorus</h1>
-          <p className="auth-sub">Collaborative notes.</p>
-
+        <main className="auth-content">
           {authStep === "email" ? (
             <form
               className="auth-form"
@@ -1379,19 +1238,31 @@ export function App() {
                 }
               }}
             >
-              <input
-                className="input-field"
-                type="email"
-                autoFocus
-                required
-                placeholder="Email"
-                value={emailInput}
-                onChange={(e) => setEmailInput(e.target.value)}
-              />
-              {authError && <div className="inline-banner denied">{authError}</div>}
+              <h1>Welcome to <em>Chorus</em></h1>
+              <p className="auth-sub">Write and share notes in real time.</p>
+              <label htmlFor="email">Email address</label>
+              <div className="email-field">
+                <Icon name="mail" />
+                <input
+                  id="email"
+                  className="input-field"
+                  type="email"
+                  autoComplete="email"
+                  autoFocus
+                  required
+                  placeholder="you@example.com"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                />
+              </div>
+              {authError && (
+                <div role="alert" className="inline-banner denied">{authError}</div>
+              )}
               <button className="primary-btn" type="submit" disabled={authBusy}>
                 {authBusy ? "Sending code…" : "Continue"}
+                <Icon name="arrow" />
               </button>
+              <p className="auth-foot">We’ll email you a one-time sign-in code.</p>
             </form>
           ) : (
             <form
@@ -1417,10 +1288,18 @@ export function App() {
                 }
               }}
             >
+              <h1>{devCode ? "Enter your code" : "Check your email"}</h1>
+              <p className="auth-sub">
+                {devCode ? "Use the local code to sign in as " : "Enter the six-digit code we sent to "}
+                <strong>{emailInput.trim().toLowerCase()}</strong>
+              </p>
+              <label htmlFor="code">Sign-in code</label>
               <input
+                id="code"
                 className="input-field otp-input"
                 type="text"
                 inputMode="numeric"
+                autoComplete="one-time-code"
                 autoFocus
                 required
                 maxLength={6}
@@ -1442,12 +1321,14 @@ export function App() {
                   </button>
                 </div>
               )}
-              {authError && <div className="inline-banner denied">{authError}</div>}
+              {authError && (
+                <div role="alert" className="inline-banner denied">{authError}</div>
+              )}
               <button className="primary-btn" type="submit" disabled={authBusy}>
                 {authBusy ? "Verifying…" : "Sign in"}
+                <Icon name="arrow" />
               </button>
               <div className="auth-foot">
-                <span>{emailInput.trim().toLowerCase()}</span>
                 <button
                   type="button"
                   className="text-link"
@@ -1462,7 +1343,7 @@ export function App() {
               </div>
             </form>
           )}
-        </div>
+        </main>
       </div>
     );
   }
@@ -1474,6 +1355,7 @@ export function App() {
   );
   const isViewer = activeNote?.myRole === "viewer";
   const shareIsOwner = shareNote?.myRole === "owner";
+  const words = activeNote ? wordCount(docText) : 0;
 
   // Unique remote live peers for header presence stack
   const liveRemotePeers = peers.filter(
@@ -1487,6 +1369,11 @@ export function App() {
       ? "synced"
       : "syncing";
 
+  const syncLabel = {
+    offline: "Offline",
+    syncing: wsConnected ? "Syncing…" : "Connecting…",
+    synced: "Synced",
+  }[syncState];
   const syncTitle = !online
     ? "Offline (edits saved locally) — click to reconnect & merge"
     : !wsConnected
@@ -1538,39 +1425,48 @@ export function App() {
         />
       )}
 
-      {/* ── Borderless Sidebar ──────────────────────────────────────────── */}
-      <aside className={`rail ${sidebarOpen ? "" : "collapsed"}`}>
+      <aside
+        id="sidebar"
+        className={`rail ${sidebarOpen ? "" : "collapsed"}`}
+        inert={!sidebarOpen}
+      >
         <div className="rail-head">
-          <span className="wordmark">Chorus</span>
+          <Wordmark />
           <button
-            className="icon-btn"
+            className="primary-btn new-note"
             onClick={handleCreateNote}
             title="New note"
             aria-label="New note"
           >
-            <PlusIcon />
+            <Icon name="plus" />
           </button>
         </div>
 
         <div className="rail-search">
+          <Icon name="search" />
           <input
-            placeholder="Search"
+            type="search"
+            aria-label="Search notes"
+            placeholder="Search notes"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
 
+        <h2 className="rail-label">{search.trim() ? "Search results" : "All notes"}</h2>
         <div className="doc-list">
           {filteredNotes.map((n) => (
             <button
               key={n.id}
               className={`doc-row ${n.id === selectedId ? "active" : ""}`}
+              aria-current={n.id === selectedId ? "true" : undefined}
               onClick={() => {
                 setSelectedId(n.id);
                 setNotice(null);
                 if (isMobileViewport()) setSidebarOpen(false);
               }}
             >
+              <Icon name="note" />
               <div className="doc-row-title">{n.title || "Untitled"}</div>
               <div className="doc-row-sub">
                 <span>{n.members.length > 1 ? `${n.members.length} people` : "Private"}</span>
@@ -1580,13 +1476,14 @@ export function App() {
           ))}
 
           {filteredNotes.length === 0 && (
-            <div style={{ padding: "14px 10px", fontSize: 12.5, color: "var(--placeholder)" }}>
-              {notes.length === 0 ? "No notes yet." : "No matches."}
+            <div className="doc-empty">
+              {notes.length === 0 ? "No notes yet" : "No matching notes"}
             </div>
           )}
         </div>
 
         <div className="rail-foot">
+          <span className="account-initial" aria-hidden="true">{email[0]}</span>
           <span className="rail-email" title={email}>
             {email}
           </span>
@@ -1638,7 +1535,7 @@ export function App() {
         </div>
       </aside>
 
-      {/* ── Dropbox Paper Canvas ────────────────────────────────────────── */}
+      {/* ── Editor ─────────────────────────────────────────────────────── */}
       <main className="paper-main">
         <header className="paper-header">
           <div className="header-group">
@@ -1647,14 +1544,37 @@ export function App() {
               onClick={() => setSidebarOpen((o) => !o)}
               title="Toggle sidebar (⌘\)"
               aria-label="Toggle sidebar"
+              aria-expanded={sidebarOpen}
+              aria-controls="sidebar"
             >
-              <SidebarIcon />
+              <Icon name="sidebar" />
             </button>
+            {activeNote && (
+              <button
+                className={`icon-btn sync-btn ${syncState}`}
+                onClick={() => setOnline((v) => !v)}
+                title={syncTitle}
+                aria-label={syncTitle}
+              >
+                <Icon name={syncState} />
+                <span>{syncLabel}</span>
+              </button>
+            )}
           </div>
 
           <div className="header-group">
+            {themeButton}
             {activeNote && (
               <>
+                <button
+                  className={`icon-btn preview-btn ${previewMode ? "active" : ""}`}
+                  onClick={() => setPreviewMode((p) => !p)}
+                  title={previewMode ? "Edit" : "Preview Markdown"}
+                  aria-label={previewMode ? "Edit" : "Preview Markdown"}
+                >
+                  <Icon name={previewMode ? "edit" : "preview"} />
+                  <span>{previewMode ? "Edit" : "Preview"}</span>
+                </button>
                 {liveRemotePeers.length > 0 ? (
                   <div className="avatar-stack">
                     {liveRemotePeers.slice(0, 4).map((p) => {
@@ -1691,50 +1611,18 @@ export function App() {
                 )}
 
                 <button
-                  className="pill-btn"
+                  className="primary-btn share-btn"
                   onClick={() => {
                     setShareMsg(null);
                     setConfirmDeleteNoteId(null);
                     setShareNoteId(activeNote.id);
                   }}
                 >
+                  <Icon name="share" />
                   Share
-                </button>
-
-                <button
-                  className={`icon-btn ${
-                    syncState === "offline"
-                      ? "sync-off"
-                      : syncState === "syncing"
-                        ? "sync-busy"
-                        : "sync-idle"
-                  }`}
-                  onClick={() => setOnline((v) => !v)}
-                  title={syncTitle}
-                  aria-label={syncTitle}
-                >
-                  <SyncIcon state={syncState} />
-                </button>
-
-                <button
-                  className={`icon-btn ${previewMode ? "active" : ""}`}
-                  onClick={() => setPreviewMode((p) => !p)}
-                  title={previewMode ? "Edit" : "Preview Markdown"}
-                  aria-label={previewMode ? "Edit" : "Preview Markdown"}
-                >
-                  <PreviewIcon preview={previewMode} />
                 </button>
               </>
             )}
-
-            <button
-              className="icon-btn"
-              onClick={toggleTheme}
-              title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-              aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-            >
-              <ThemeIcon theme={theme} />
-            </button>
           </div>
         </header>
 
@@ -1848,6 +1736,7 @@ export function App() {
               <Fragment key={activeNote.id}>
                 <input
                   className="paper-title"
+                  aria-label="Note title"
                   value={activeNote.title}
                   readOnly={isViewer}
                   placeholder="Untitled"
@@ -1901,6 +1790,7 @@ export function App() {
                   <textarea
                     ref={textareaRef}
                     className="paper-body"
+                    aria-label="Note body"
                     value={composingText ?? docText}
                     readOnly={isViewer && online}
                     placeholder={isViewer ? "View-only note." : "Start writing…"}
@@ -2012,17 +1902,14 @@ export function App() {
               </Fragment>
             ) : notesLoaded ? (
               <div className="empty-paper">
-                <h2>{notes.length > 0 ? "Select a note" : "Write Together"}</h2>
+                <h2>{notes.length > 0 ? "Select a note" : "Write together"}</h2>
                 <p>
                   {notes.length > 0
                     ? "Choose a note from the sidebar, or create a new one."
-                    : "Create a note and invite collaborators by email. Edits merge in real time with Fugue CRDT, even across offline sessions. Backed by LemmaScript and Cloudflare."}
+                    : "Start a note and invite others by email. Your offline edits sync when you reconnect."}
                 </p>
-                <button
-                  className="primary-btn"
-                  style={{ padding: "10px 20px" }}
-                  onClick={handleCreateNote}
-                >
+                <button className="primary-btn" onClick={handleCreateNote}>
+                  <Icon name="plus" />
                   New note
                 </button>
               </div>
@@ -2030,10 +1917,16 @@ export function App() {
           </div>
         </div>
 
+        {notesLoaded && notes.length === 0 && (
+          <footer className="paper-footer credits">
+            Powered by Fugue CRDT, LemmaScript and Cloudflare
+          </footer>
+        )}
+
         {activeNote && (
           <footer className="paper-footer">
             <span>
-              {wordCount(docText)} words
+              {words} {words === 1 ? "word" : "words"}
               {docNodeCount >= Math.floor(MAX_DOC_NODES * 0.75)
                 ? ` · ${docNodeCount.toLocaleString()}/${MAX_DOC_NODES.toLocaleString()} node limit`
                 : ""}
@@ -2069,9 +1962,14 @@ export function App() {
             setConfirmDeleteNoteId(null);
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-labelledby="share-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-head">
-              <h3>Share &ldquo;{shareNote.title || "Untitled"}&rdquo;</h3>
+              <h3 id="share-title">Share &ldquo;{shareNote.title || "Untitled"}&rdquo;</h3>
               <button
                 className="ghost-text-btn"
                 onClick={() => {
@@ -2102,6 +2000,7 @@ export function App() {
                   <div className="member-controls">
                     <select
                       className="role-select"
+                      aria-label={`Role for ${m.email}`}
                       value={m.role}
                       disabled={!shareIsOwner || shareBusy}
                       onChange={async (e) => {
@@ -2197,7 +2096,7 @@ export function App() {
               >
                 <input
                   className="input-field"
-                  style={{ flex: 1, padding: "8px 11px", fontSize: 13 }}
+                  aria-label="Invite by email"
                   type="email"
                   placeholder="name@domain.com"
                   disabled={shareBusy}
@@ -2206,6 +2105,7 @@ export function App() {
                 />
                 <select
                   className="role-select"
+                  aria-label="Invite role"
                   disabled={shareBusy}
                   value={inviteRole}
                   onChange={(e) => setInviteRole(e.target.value as Role)}
@@ -2218,7 +2118,6 @@ export function App() {
                   className="primary-btn"
                   type="submit"
                   disabled={shareBusy}
-                  style={{ padding: "8px 14px", fontSize: 13 }}
                 >
                   Invite
                 </button>
